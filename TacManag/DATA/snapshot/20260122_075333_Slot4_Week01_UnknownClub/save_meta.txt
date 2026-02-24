@@ -1,0 +1,5 @@
+suffix=V
+slot=4
+week=1
+teamname=UnknownClub
+timestamp=20260122_075333

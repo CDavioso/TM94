@@ -1,0 +1,5 @@
+suffix=V
+slot=4
+week=32
+teamname=The Reds / Pool
+timestamp=20260123_070227

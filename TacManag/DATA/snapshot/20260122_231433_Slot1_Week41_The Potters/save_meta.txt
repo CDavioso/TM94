@@ -1,0 +1,5 @@
+suffix=S
+slot=1
+week=41
+teamname=The Potters
+timestamp=20260122_231433

@@ -1,0 +1,69 @@
+{
+  "targets": {
+    "exe_list_1": {
+      "file_path": "C:\\Games\\TacManag\\DATA\\TACTMAN.EXE",
+      "base_offset": 167756,
+      "count": 46,
+      "stride": 13,
+      "max_len": 12,
+      "encoding": "ascii",
+      "pad_byte": 32,
+      "terminator": "null",
+      "transforms": ["strip", "upper", "collapse_spaces"],
+      "truncate": true,
+      "abbrev_map": {
+        "CRYSTAL PALACE": "CRYSTAL PAL"
+      },
+      "guard_offset": null,
+      "guard_hex": null
+    },
+    "exe_list_2": {
+      "file_path": "C:\\Games\\TacManag\\DATA\\TACTMAN.EXE",
+      "base_offset": 177947,
+      "count": 46,
+      "stride": 13,
+      "max_len": 12,
+      "encoding": "ascii",
+      "pad_byte": 32,
+      "terminator": "null",
+      "align": "right",
+      "transforms": ["strip", "upper", "collapse_spaces"],
+      "truncate": true,
+      "abbrev_map": {
+        "CRYSTAL PALACE": "CRYSTAL PAL"
+      },
+      "guard_offset": null,
+      "guard_hex": null
+    },
+    "exe_list_3": {
+      "file_path": "C:\\Games\\TacManag\\DATA\\TACTMAN.EXE",
+      "mode": "list3_stream",
+      "base_offset": 181390,
+      "token_count": 46,
+      "encoding": "ascii",
+      "pad_byte": 32,
+      "transforms": ["strip", "upper", "collapse_spaces"],
+      "truncate": true,
+      "abbrev_map": {},
+      "guard_offset": null,
+      "guard_hex": null
+    },
+    "clubs": {
+      "file_path": "C:\\Games\\TacManag\\DATA\\CLUBS.DAT",
+      "mode": "fixed",
+      "base_offset": 0,
+      "count": 46,
+      "stride": 16,
+      "max_len": 15,
+      "encoding": "ascii",
+      "pad_byte": 32,
+      "terminator": "none",
+      "align": "left",
+      "transforms": ["strip", "upper", "collapse_spaces"],
+      "truncate": true,
+      "abbrev_map": {},
+      "guard_offset": null,
+      "guard_hex": null
+    }
+  }
+}

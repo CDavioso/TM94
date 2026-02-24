@@ -1,0 +1,5 @@
+suffix=V
+slot=4
+week=20
+teamname=The Reds
+timestamp=20260122_164807
