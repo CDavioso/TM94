@@ -1,0 +1,7642 @@
+from __future__ import annotations
+from typing import Optional, List, Tuple, Dict, Any
+import json, shutil, datetime
+from dataclasses import dataclass
+
+EDITOR_NAME = "Tactical Manager Editor"
+EDITOR_VERSION = "0.86.0"
+
+# --- Crest palette support (ICONS.CHR / Crests 78×64) -------------------------
+# Tactical Manager uses small, semantic indexed palettes for crests (typically 16-ish colours),
+# rather than the same global UI/pitch palette. In the editor we support an override that
+# replaces palette indices 0..63 when previewing crests.
+
+CREST_TEMPLATE_16 = [
+    (0, 0, 0),       # 0 background (in-game appears black; not transparent)
+    (0, 0, 0),       # 1 black / outline
+    (255, 255, 255), # 2 white
+    (192, 0, 0),     # 3 primary A
+    (0, 64, 160),    # 4 primary B
+    (0, 160, 0),     # 5 primary C
+    (255, 200, 0),   # 6 accent / gold
+    (128, 128, 128), # 7 mid grey
+    (64, 64, 64),    # 8 dark grey
+    (255, 128, 0),   # 9 orange
+    (160, 0, 96),    # 10 magenta/claret-ish
+    (0, 160, 160),   # 11 cyan
+    (120, 200, 255), # 12 light blue
+    (0, 0, 128),     # 13 navy
+    (200, 240, 80),  # 14 lime/yellow-green
+    (255, 80, 80),   # 15 light red
+]
+
+
+# AI crest import background replacement options (palette index numbers)
+# Note: Tactical Manager crests are opaque; there is no true transparency.
+CREST_BG_OPTIONS = [
+    ("No Change", None),
+    ("UI Green", 25),
+    ("Black (idx 1)", 1),
+    ("White (idx 48)", 48),
+    ("Dark Blue", 14),
+    ("Light Blue", 40),
+    ("Dark Grey", 5),
+    ("Light Grey", 42),
+    ("Red", 8),
+]
+# AI crest import layout modes
+CREST_LAYOUT_OPTIONS = [
+    "Auto",
+    "Badge/Shield",
+    "Header/Footer",
+]
+
+
+# Simple starter presets (you can fine-tune via the "Edit…" button).
+CREST_PRESETS_16 = {
+    "Template": CREST_TEMPLATE_16,
+    "Liverpool": [
+        (0,0,0),(0,0,0),(255,255,255),
+        (160,0,0),(220,20,20),(255,200,0),(255,140,0),
+        (128,128,128),(64,64,64),(255,220,120),(120,0,0),
+        (0,0,128),(120,200,255),(0,0,64),(200,200,200),(255,80,80)
+    ],
+    "Sheffield Wed": [
+        (0,0,0),(0,0,0),(255,255,255),
+        (0,70,140),(60,160,255),(0,40,90),(220,220,220),
+        (160,160,160),(80,80,80),(0,0,128),(120,200,255),
+        (0,120,220),(0,0,64),(200,200,200),(40,120,200),(0,0,0)
+    ],
+    "Ipswich": [
+        (0,0,0),(0,0,0),(255,255,255),
+        (0,90,180),(0,150,255),(255,220,0),(255,140,0),
+        (160,160,160),(80,80,80),(0,0,128),(120,200,255),
+        (0,120,0),(200,200,200),(64,64,64),(255,80,80),(160,0,96)
+    ],
+    "Aston Villa": [
+        (0,0,0),(0,0,0),(255,255,255),
+        (130,0,60),(180,0,90),(80,170,220),(120,200,255),
+        (255,200,0),(255,140,0),(160,160,160),(80,80,80),
+        (0,0,128),(0,0,64),(200,200,200),(255,80,80),(200,240,80)
+    ],
+    "Norwich": [
+        (0,0,0),(0,0,0),(255,255,255),
+        (0,140,0),(0,200,0),(255,220,0),(255,255,120),
+        (160,160,160),(80,80,80),(0,0,128),(0,0,64),
+        (0,120,0),(200,200,200),(255,80,80),(200,240,80),(120,200,255)
+    ],
+}
+
+# --- 64-colour crest palette support -----------------------------------------
+# ICONS.CHR crests appear to use a 64-entry palette (indices 0..63).
+# We keep the legacy 16-colour presets as "first 64 entries" helpers.
+
+def _expand_16_to_64(p16, fill64=None):
+    """Return a 64-colour list where entries 0..15 come from p16 and 16..63 from fill64 (or grayscale)."""
+    cols16 = list(p16 or [])
+    if len(cols16) < 16:
+        cols16 += [(0, 0, 0)] * (16 - len(cols16))
+    if fill64 is None:
+        fill64 = [(i * 4, i * 4, i * 4) for i in range(64)]
+    fill = list(fill64)
+    if len(fill) < 64:
+        fill += [(0, 0, 0)] * (64 - len(fill))
+    out = fill[:64]
+    out[:16] = cols16[:16]
+    return out
+
+# Default 64-colour template: grayscale ramp with the first 16 taken from the legacy template.
+CREST_TEMPLATE_64 = _expand_16_to_64(CREST_TEMPLATE_16, [(i * 4, i * 4, i * 4) for i in range(64)])
+
+
+# --- Crest/Team order mapping (for Team tab crest previews) ---
+ICONS_CHR_TEAM_ORDER = ['ARSENAL', 'CRYSTAL PALACE', 'NORWICH CITY', 'ASTON VILLA', 'NOTTINGHAM FOREST', 'LIVERPOOL', 'SHEFFIELD WED', 'QPR', 'TOTTENHAM', 'SHEFFIELD UTD', 'EVERTON', 'COVENTRY', 'LEEDS UNITED', 'NOTTS COUNTY', 'MAN UNITED', 'OLDHAM ATH', 'WIMBLEDON', 'CHELSEA', 'WEST HAM', 'MAN CITY', 'SOUTHAMPTON', 'LUTON TOWN', 'BIRMINGHAM', 'CHARLTON ATH', 'GRIMSBY TOWN', 'NEWCASTLE', 'OXFORD UTD', 'BRISTOL CITY', 'WOLVES', 'SOUTHEND UTD', 'SUNDERLAND', 'PORTSMOUTH', 'BARNSLEY', 'LEICESTER CITY', 'BLACKBURN ROV', 'TRANMERE ROV', 'MILLWALL', 'DERBY COUNTY', 'WEST BROM', 'MIDDLESBROUGH', 'SWINDON TOWN', 'BOLTON WANDERERS', 'PETERBOROUGH', 'IPSWICH TOWN', 'STOKE CITY', 'WATFORD']
+SIDES_DAT_TEAM_ORDER = ['ARSENAL', 'SWINDON TOWN', 'NORWICH CITY', 'ASTON VILLA', 'NEWCASTLE', 'LIVERPOOL', 'SHEFFIELD WED', 'QPR', 'TOTTENHAM', 'SHEFFIELD UTD', 'EVERTON', 'COVENTRY CITY', 'LEEDS UNITED', 'IPSWICH TOWN', 'MANCHESTER UTD', 'OLDHAM ATH', 'WIMBLEDON', 'CHELSEA', 'WEST HAM', 'MAN CITY', 'SOUTHAMPTON', 'BLACKBURN R', 'BIRMINGHAM', 'CHARLTON ATH', 'GRIMSBY TOWN', 'NOTTINGHAM FOREST', 'OXFORD UNITED', 'BRISTOL CITY', 'WOLVERHAMPTON', 'SOUTHEND UTD', 'SUNDERLAND', 'PORTSMOUTH', 'BARNSLEY', 'LEICESTER', 'LUTON TOWN', 'TRANMERE ROV', 'MILLWALL', 'DERBY COUNTY', 'WEST BROMWICH', 'MIDDLESBROUGH', 'CRYSTAL PALACE', 'BOLTON WANDERERS', 'PETERBOROUGH', 'NOTTS COUNTY', 'STOKE CITY', 'WATFORD']
+
+
+# Explicit TEAM index -> ICONS.CHR tile index mapping (TEAM/PLAYER order -> EXE crest order)
+TEAM_INDEX_TO_ICON_INDEX = {
+    0: 0,
+    1: 40,
+    2: 2,
+    3: 3,
+    4: 25,
+    5: 5,
+    6: 6,
+    7: 7,
+    8: 8,
+    9: 9,
+    10: 10,
+    11: 11,
+    12: 12,
+    13: 42,
+    14: 14,
+    15: 15,
+    16: 16,
+    17: 17,
+    18: 18,
+    19: 19,
+    20: 20,
+    21: 34,
+    22: 22,
+    23: 23,
+    24: 24,
+    25: 4,
+    26: 26,
+    27: 27,
+    28: 28,
+    29: 29,
+    30: 30,
+    31: 31,
+    32: 32,
+    33: 33,
+    34: 21,
+    35: 35,
+    36: 36,
+    37: 37,
+    38: 38,
+    39: 39,
+    40: 1,
+    41: 41,
+    42: 43,
+    43: 13,
+    44: 44,
+    45: 45,
+}
+import tkinter as tk
+import re
+import os
+import webbrowser
+from collections import Counter
+try:
+    from PIL import Image  # Pillow (optional, enables PNG import/export)
+    PIL_AVAILABLE = True
+except Exception:
+    Image = None
+    PIL_AVAILABLE = False
+
+
+class _HoverTooltip:
+    """Small tooltip helper (Tkinter-safe)."""
+    def __init__(self, widget, text: str):
+        self.widget = widget
+        self.text = text
+        self.tip = None
+        widget.bind("<Enter>", self._show, add="+")
+        widget.bind("<Leave>", self._hide, add="+")
+        widget.bind("<ButtonPress>", self._hide, add="+")
+    def _show(self, _event=None):
+        if self.tip is not None or not self.text:
+            return
+        try:
+            x = self.widget.winfo_rootx() + 10
+            y = self.widget.winfo_rooty() + self.widget.winfo_height() + 8
+            self.tip = tk.Toplevel(self.widget)
+            self.tip.wm_overrideredirect(True)
+            self.tip.wm_geometry(f"+{x}+{y}")
+            lbl = tk.Label(self.tip, text=self.text, justify="left", relief="solid", borderwidth=1, padx=6, pady=3)
+            lbl.pack()
+        except Exception:
+            self.tip = None
+    def _hide(self, _event=None):
+        if self.tip is not None:
+            try:
+                self.tip.destroy()
+            except Exception:
+                pass
+            self.tip = None
+
+# --- TM94 header colour indices (TEAM*.DAT 0x09C/0x09D) ---
+# Definitive mapping based on in-game verification (clubs in stock data).
+TM94_HEADER_COLOURS = {
+    0x00: "Royal Blue",
+    0x18: "Red",
+    0x30: "White",
+    0x10: "Yellow",
+    0x08: "Green",
+    0x40: "Magenta",
+    0x20: "Light Blue",
+    0x48: "Black",
+    0x28: "Dark Blue",
+    0x38: "Orange",
+}
+
+
+# Editor-only RGB previews for the few verified header colours.
+# This does NOT change what is written to TEAM*.DAT (still the index).
+TM94_HEADER_RGB = {
+    0x00: (65, 105, 225),   # Royal Blue
+    0x18: (220, 20, 60),    # Red
+    0x30: (245, 245, 245),  # White
+    0x10: (255, 215, 0),    # Yellow
+    0x08: (0, 128, 0),      # Green
+    0x40: (160, 32, 240),   # Magenta / claret-ish
+    0x20: (135, 206, 235),  # Light Blue
+    0x48: (0, 0, 0),        # Black
+    0x28: (0, 0, 139),      # Dark Blue
+    0x38: (255, 140, 0),    # Orange
+}
+
+def tm94_colour_rgb_hex(idx: int) -> str:
+    idx = idx & 0xFF
+    rgb = TM94_HEADER_RGB.get(idx)
+    if not rgb:
+        return "#777777"  # unknown
+    r, g, b = rgb
+    return f"#{r:02X}{g:02X}{b:02X}"
+
+
+def tm94_colour_name(idx: int) -> str:
+    idx = idx & 0xFF
+    return TM94_HEADER_COLOURS.get(idx, f"Unknown (0x{idx:02X})")
+
+import json
+
+def parse_int_auto(s: str) -> int:
+    """Parse either decimal or hex (0x.., $.., or bare hex if it contains A-F)."""
+    s = (s or "").strip()
+    if not s:
+        return 0
+    try:
+        if s.lower().startswith("0x"):
+            return int(s, 16)
+        if s.startswith("$"):
+            return int(s[1:], 16)
+        if re.search(r"[a-fA-F]", s):
+            return int(s, 16)
+        return int(s, 10)
+    except Exception:
+        return 0
+from pathlib import Path
+from tkinter import ttk, filedialog, messagebox
+from pathlib import Path
+
+# =========================
+# Tactical Manager (1994)
+# GUI Player Editor (PL + 1st Division only)
+# =========================
+
+# --- Constants ---
+REC_SIZE = 0x40
+SQUAD_SIZE = 20
+SQUAD_BYTES = REC_SIZE * SQUAD_SIZE  # 0x500
+AGE_BASE = 94
+
+# CLUBS.DAT: 16-byte records = 15 ASCII (space padded) + 1 byte (rep/level/unknown)
+CLUB_REC_SIZE = 16
+
+
+# TEAM*.DAT parsing (team records)
+TEAM_REC_SIZE = 0x200
+
+TEAM_OFF_MANAGER = 0x00
+TEAM_LEN_MANAGER = 20
+
+TEAM_OFF_STADIUM = 0x2A
+TEAM_LEN_STADIUM = 16
+
+TEAM_OFF_CITY = 0x3A
+TEAM_LEN_CITY = 16
+
+TEAM_OFF_NICKNAME = 0x4A
+TEAM_LEN_NICKNAME = 16
+
+TEAM_OFF_REPUTATION = 0x9B
+TEAM_OFF_COL_PRIMARY = 0x9C
+TEAM_OFF_COL_SECONDARY = 0x9D
+
+TEAM_OFF_BUDGET = 0x0DC  # 2 bytes, big-endian, £000s
+
+# Backwards-compatible TEAM aliases used in older code paths
+TEAM_OFF_REP = TEAM_OFF_REPUTATION
+TEAM_OFF_COL1 = TEAM_OFF_COL_PRIMARY
+TEAM_OFF_COL2 = TEAM_OFF_COL_SECONDARY
+TEAM_OFF_NICK = TEAM_OFF_NICKNAME
+TEAM_LEN_NICK = TEAM_LEN_NICKNAME
+
+
+
+# MANAGERS.DAT parsing (manager records)
+# Record size is fixed at 0x40 bytes (64) per record, same as player records.
+# Confirmed offsets within each record:
+MAN_OFF_NAME = 0x00
+MAN_LEN_NAME = 20
+MAN_OFF_REP = 0x14
+MAN_OFF_CLASS = 0x15
+MAN_OFF_SEASON_LOSSES1 = 0x28
+MAN_OFF_SEASON_LOSSES2 = 0x2C
+MAN_OFF_STREAK_WINS = 0x3E
+MAN_OFF_STREAK_LOSSES = 0x3F
+MAN_OFF_SEASON_WINS = 0x56
+MAN_OFF_SEASON_DRAWS = 0x58
+
+# Smallest possible record size given known offsets (inclusive)
+MAN_REC_SIZE = 0x40
+MAN_MIN_REC_SIZE = MAN_REC_SIZE  # fixed
+# User-provided playable club ranges inside CLUBS.DAT (byte offsets, inclusive start offsets)
+PL_START_OFF = 0x0000
+PL_END_OFF   = 0x0150  # last PL club record starts here (Blackburn R)
+DIV1_START_OFF = 0x0160
+DIV1_END_OFF   = 0x02D0  # last Div1 club record starts here (Watford)
+
+def off_to_idx(off: int) -> int:
+    return off // CLUB_REC_SIZE
+
+PL_FIRST_IDX = off_to_idx(PL_START_OFF)
+PL_LAST_IDX  = off_to_idx(PL_END_OFF)
+DIV1_FIRST_IDX = off_to_idx(DIV1_START_OFF)
+DIV1_LAST_IDX  = off_to_idx(DIV1_END_OFF)
+
+# --- Helpers ---
+def u16le(b: bytes) -> int:
+    return b[0] | (b[1] << 8)
+
+
+
+def u16be(b: bytes) -> int:
+    return (b[0] << 8) | b[1]
+
+def set_u16be(buf: bytearray, off: int, val: int):
+    val = max(0, min(65535, int(val)))
+    buf[off] = (val >> 8) & 0xFF
+    buf[off + 1] = val & 0xFF
+
+
+def set_u16le(buf, off: int, val: int):
+    val = max(0, min(65535, int(val)))
+    buf[off] = val & 0xFF
+    buf[off + 1] = (val >> 8) & 0xFF
+
+def get_ascii(buf: bytes, off: int, ln: int) -> str:
+    return buf[off:off + ln].decode("ascii", errors="ignore").rstrip(" ")
+
+
+def _safe_u8(rec: bytes, off: int):
+    return rec[off] if 0 <= off < len(rec) else None
+
+def _safe_u16le(rec: bytes, off: int):
+    if off < 0 or off + 1 >= len(rec):
+        return None
+    return rec[off] | (rec[off + 1] << 8)
+
+
+def set_ascii(buf, off: int, ln: int, s: str):
+    s = (s or "")[:ln]
+    raw = s.encode("ascii", errors="ignore")
+    raw = raw + b" " * (ln - len(raw))
+    buf[off:off + ln] = raw
+
+def hi_nib(x: int) -> int:
+    return (x >> 4) & 0xF
+
+def lo_nib(x: int) -> int:
+    return x & 0xF
+
+def pack_nibs(hi: int, lo: int) -> int:
+    return ((max(0, min(15, int(hi))) & 0xF) << 4) | (max(0, min(15, int(lo))) & 0xF)
+
+def get_packed_pair(byte_val: int):
+    return hi_nib(byte_val), lo_nib(byte_val)
+
+def set_packed_pair(buf, off: int, a: int, b: int):
+    buf[off] = pack_nibs(a, b)
+
+# --- Labels ---
+POS_LABELS = {
+    0x01: "GK", 0x02: "DEF", 0x03: "M/D", 0x04: "MID", 0x05: "M/A", 0x06: "ATT", 0x07: "Vacant"
+}
+STATUS_LABELS = {
+    0x01: "Goalkeeper",
+    0x02: "Defender",
+    0x03: "Sweeper",
+    0x04: "Midfielder",
+    0x05: "Winger",
+    0x06: "Attacker",
+    0x07: "SENT OFF (avoid)",
+    0x08: "Sub",
+    0x09: "Reserve",
+    0x0B: "Injured",
+    0x0C: "Vacant",
+}
+
+
+INV_POS = {v: k for k, v in POS_LABELS.items()}
+INV_STATUS = {v: k for k, v in STATUS_LABELS.items()}
+
+# --- Team name block system (writable Team Name milestone) -------------------
+# We do NOT "guess" executable offsets. Provide a JSON config to enable writes.
+# If no config is present, the Team Name field remains read-only.
+
+@dataclass
+class TeamNameTargetSpec:
+    key: str
+    file_path: str
+    base_offset: int
+    count: int
+    stride: int
+    max_len: int  # maximum bytes for the *text* portion (excluding any terminator byte)
+    # Note: keep non-default fields (above) before defaulted fields for Py3.8 dataclasses.
+    mode: str = "fixed_table"  # fixed_table | list3_stream
+    encoding: str = "ascii"
+    pad_byte: int = 0x20
+    terminator: str = "none"  # "none" | "null"
+    align: str = "left"       # "left" | "right"
+    guard_offset: Optional[int] = None
+    guard_hex: Optional[str] = None
+
+    # Mapping from TeamSlotID -> this list's index. If empty/None, identity is used.
+    mapping: Optional[List[int]] = None
+
+    # Optional per-target formatting controls
+    transforms: Optional[List[str]] = None  # e.g. ["strip","upper","collapse_spaces"]
+    truncate: bool = False               # if True, truncate text to max_len instead of failing
+    abbrev_map: Optional[Dict[str, str]] = None  # exact-match overrides after transforms
+
+    def validate_entry_index(self, idx: int) -> None:
+        if idx < 0 or idx >= self.count:
+            raise ValueError(f"{self.key}: entry index {idx} out of range (0..{self.count-1}).")
+
+    def entry_offset(self, idx: int) -> int:
+        self.validate_entry_index(idx)
+        return int(self.base_offset) + int(idx) * int(self.stride)
+
+
+    def map_team_slot_to_index(self, team_slot_id: int) -> int:
+        if not self.mapping:
+            return team_slot_id
+        if team_slot_id < 0 or team_slot_id >= len(self.mapping):
+            raise ValueError(f"{self.key}: mapping does not cover TeamSlotID {team_slot_id}.")
+        return self.mapping[team_slot_id]
+
+    def _apply_transforms(self, s: str) -> str:
+        s = "" if s is None else str(s)
+
+        tx = self.transforms or []
+        for t in tx:
+            tt = t.lower().strip()
+            if tt == "strip":
+                s = s.strip()
+            elif tt == "upper":
+                s = s.upper()
+            elif tt == "lower":
+                s = s.lower()
+            elif tt == "collapse_spaces":
+                s = " ".join(s.split())
+            else:
+                raise ValueError(f"{self.key}: unknown transform {t!r}.")
+        return s
+
+    def format_bytes(self, name: str) -> bytes:
+        # Normalize
+        s = self._apply_transforms(name)
+
+        # Abbreviation override (after transforms)
+        if self.abbrev_map:
+            s = self.abbrev_map.get(s, s)
+
+        # Validate allowed characters (printable ASCII only for now)
+        for ch in s:
+            o = ord(ch)
+            if o < 32 or o > 126:
+                raise ValueError(f"{self.key}: illegal character {ch!r}.")
+
+        b = s.encode(self.encoding, errors="strict")
+
+        # Enforce max length (text capacity)
+        if len(b) > self.max_len:
+            if self.truncate:
+                b = b[: self.max_len]
+            else:
+                raise ValueError(f"{self.key}: name too long ({len(b)} > {self.max_len}).")
+
+        pad = bytes([self.pad_byte])
+
+        if self.terminator == "null":
+            # Layout: [text (max_len bytes, padded)] + [0x00] (+ any extra pad up to stride)
+            text_part = (b.rjust(self.max_len, pad) if str(self.align).lower().strip() == "right" else b.ljust(self.max_len, pad))
+            out = text_part + b"\x00"
+            if len(out) > self.stride:
+                # Safety: stride must accommodate max_len + terminator
+                raise ValueError(f"{self.key}: stride {self.stride} too small for max_len {self.max_len} + null terminator.")
+            out = out.ljust(self.stride, pad)
+            return out[: self.stride]
+
+        # No terminator: fixed-size field of 'stride' bytes
+        out = (b.rjust(self.stride, pad) if str(self.align).lower().strip() == "right" else b.ljust(self.stride, pad))
+        return out[: self.stride]
+
+class TeamNameConfig:
+    """Holds TeamName target specs loaded from teamname_config.json.
+
+    This class is deliberately lightweight: it only stores a dict of
+    TeamNameTargetSpec and keeps the last load error for UI display.
+    """
+
+    # These are class-level (shared) so the UI can read them without
+    # holding onto an instance.
+    last_error: Optional[str] = None
+    _last_load_error: str = ""
+
+    def __init__(self, targets: Dict[str, TeamNameTargetSpec]):
+        self.targets = targets
+
+    @staticmethod
+    def template(defaults: Dict[str, str]) -> Dict[str, Any]:
+        return {
+            "version": 1,
+            "notes": "Fill in offsets/counts/stride/max_len/mapping for exe lists + sides/clubs. Writes stay disabled until this is valid.",
+            "targets": {
+                "exe_list_1": {"mode": "fixed_table", "file_path": defaults.get("tactman_exe", "TACTMAN.EXE"), "base_offset": 0, "count": 0, "stride": 16, "max_len": 15, "encoding": "ascii", "pad_byte": 32, "terminator": "none", "align": "left", "guard_offset": None, "guard_hex": None, "mapping": []},
+                "exe_list_2": {"mode": "fixed_table", "file_path": defaults.get("tactman_exe", "TACTMAN.EXE"), "base_offset": 0, "count": 0, "stride": 16, "max_len": 15, "encoding": "ascii", "pad_byte": 32, "terminator": "none", "align": "left", "guard_offset": None, "guard_hex": None, "mapping": []},
+                "exe_list_3": {"mode": "fixed_table", "file_path": defaults.get("tactman_exe", "TACTMAN.EXE"), "base_offset": 0, "count": 0, "stride": 16, "max_len": 15, "encoding": "ascii", "pad_byte": 32, "terminator": "none", "align": "left", "guard_offset": None, "guard_hex": None, "mapping": []},
+                "sides":      {"mode": "fixed_table", "file_path": defaults.get("sides_dat", "SIDES.DAT"),  "base_offset": 0, "count": 0, "stride": 16, "max_len": 15, "encoding": "ascii", "pad_byte": 32, "terminator": "none", "align": "left", "guard_offset": None, "guard_hex": None, "mapping": []},
+                "clubs":      {"mode": "fixed_table", "file_path": defaults.get("clubs_dat", "CLUBS.DAT"),  "base_offset": 0, "count": 0, "stride": 15, "max_len": 15, "encoding": "ascii", "pad_byte": 32, "terminator": "none", "align": "left", "guard_offset": None, "guard_hex": None, "mapping": []},
+            },
+        }
+
+    @staticmethod
+    def try_load(path: Path) -> Optional["TeamNameConfig"]:
+        try:
+            if not path.exists():
+                return None
+            raw = path.read_text(encoding="utf-8")
+            if raw and raw[0] == "\ufeff":
+                raw = raw.lstrip("\ufeff")
+            obj = json.loads(raw)
+            targets: Dict[str, TeamNameTargetSpec] = {}
+            for key, spec in (obj.get("targets") or {}).items():
+                targets[key] = TeamNameTargetSpec(
+                    key=key,
+                    file_path=str(spec.get("file_path") or ""),
+                    mode=str(spec.get("mode") or "fixed_table"),
+                    base_offset=int(spec.get("base_offset") or 0),
+                    count=int(spec.get("count") or 0),
+                    stride=int(spec.get("stride") or 0),
+                    max_len=int(spec.get("max_len") or 0),
+                    encoding=str(spec.get("encoding") or "ascii"),
+                    pad_byte=int(spec.get("pad_byte") or 32),
+                    terminator=str(spec.get("terminator") or "none"),
+                    align=str(spec.get("align") or "left"),
+                    guard_offset=spec.get("guard_offset", None),
+                    guard_hex=spec.get("guard_hex", None),
+                    mapping=list(spec.get("mapping") or []) if spec.get("mapping") is not None else None,
+                    transforms=list(spec.get("transforms") or []) if spec.get("transforms") is not None else None,
+                    truncate=bool(spec.get("truncate") or False),
+                    abbrev_map=dict(spec.get("abbrev_map") or {}) if spec.get("abbrev_map") is not None else None,
+                )
+            if not targets:
+                return None
+            TeamNameConfig.last_error = None
+            TeamNameConfig.last_error = None
+            return TeamNameConfig(targets=targets)
+        except Exception as e:
+            try:
+                TeamNameConfig._last_load_error = str(e)
+                TeamNameConfig.last_error = str(e)
+            except Exception:
+                pass
+            return None
+
+# --- CLUBS.DAT parsing (playable only) ---
+def read_clubs_dat(path: Path) -> list[tuple[str, int, int]]:
+    """
+    Returns list of (name, rep_byte, clubs_index) for ALL records in CLUBS.DAT.
+    We filter to playable league ranges after detecting the PLAYER file.
+    """
+    raw = path.read_bytes()
+    clubs: list[tuple[str, int, int]] = []
+    n = len(raw) // CLUB_REC_SIZE
+    for i in range(n):
+        rec = raw[i * CLUB_REC_SIZE:(i + 1) * CLUB_REC_SIZE]
+        name = rec[:15].decode("ascii", errors="ignore").rstrip(" ")
+        rep = rec[15]
+        clubs.append((name, rep, i))
+
+    # Quirk: first Premier League slot is labeled "RAYL" but is Arsenal.
+    if PL_FIRST_IDX < len(clubs):
+        nm, rp, idx = clubs[PL_FIRST_IDX]
+        if nm == "RAYL":
+            clubs[PL_FIRST_IDX] = ("ARSENAL", rp, idx)
+
+    return clubs
+
+def playable_clubs_for_league(all_clubs: list[tuple[str, int, int]], league: str) -> list[tuple[str, int, int]]:
+    if league == "Premier League":
+        lo, hi = PL_FIRST_IDX, PL_LAST_IDX
+    elif league == "1st Division":
+        lo, hi = DIV1_FIRST_IDX, DIV1_LAST_IDX
+    else:
+        return []
+    out = [c for c in all_clubs if lo <= c[2] <= hi and c[0] != ""]
+    out.sort(key=lambda x: x[2])  # preserve CLUBS.DAT ordering
+    return out
+
+# --- GUI ---
+class App:
+    def __init__(self, root: tk.Tk):
+        self.root = root
+        self._tooltips = []
+        # Team-name block config (optional; enables writable Team Name)
+        try:
+            self._teamname_cfg_dir = Path(__file__).resolve().parent
+        except Exception:
+            self._teamname_cfg_dir = Path.cwd()
+        self.teamname_config_path = self._teamname_cfg_dir / "teamname_config.json"
+        self.teamname_config: Optional[TeamNameConfig] = TeamNameConfig.try_load(self.teamname_config_path)
+        self.teamname_last_report: str = ""
+        # Ensure common vars exist regardless of which tab creates them first
+        self.v_fresh = tk.StringVar()   # Freshness (0x2A) shown as in-game value
+        self.v_hat = tk.StringVar()     # Hat tricks (0x2C hi)
+        self.v_total = tk.StringVar()   # computed total score
+        self.v_injury = tk.StringVar()  # 0x31 lo
+        self.v_badbeh = tk.StringVar()  # 0x31 hi
+        self.v_wild = tk.StringVar()    # 0x34
+        self.root.title("Tactical Manager GUI Player Editor (PL + 1st Division)")
+
+        # Load CLUBS.DAT once (required)
+        self.clubs_path = self._find_clubs_dat()
+        if not self.clubs_path:
+            messagebox.showerror("Missing CLUBS.DAT", "Could not find CLUBS.DAT next to the script or in the same folder.")
+            raise SystemExit(1)
+        self.all_clubs = read_clubs_dat(self.clubs_path)
+
+        # Player file state
+        self.player_path: Optional[Path] = None
+        self.data: Optional[bytearray] = None
+        self.league_name: Optional[str] = None
+        self.playable_clubs: list[tuple[str, int, int]] = []  # (name, rep, idx)
+        self.club_to_offset: dict[str, int] = {}
+
+        self.current_club: Optional[str] = None
+        self.current_player_index: Optional[int] = None
+        # Mapping from visible list row -> squad slot index (0..19)
+        self.display_to_slot: list[int] = list(range(SQUAD_SIZE))
+
+        # Search mode state (filters players across the loaded league)
+        self.search_mode: bool = False
+        # Each entry: (club_name, slot_idx, rec_idx, display_label)
+        self.search_results: list[tuple[str, int, int, str]] = []
+
+        # Team file state
+        self.team_path: Optional[Path] = None
+        self.team_data: Optional[bytearray] = None
+        # Also keep both TEAM files loaded (TEAM1.DAT + TEAM2.DAT) for crest/team lookup
+        self.team1_path: Optional[Path] = None
+        self.team2_path: Optional[Path] = None
+        self.team1_data: Optional[bytearray] = None
+        self.team2_data: Optional[bytearray] = None
+
+        self.team_league_name: Optional[str] = None
+
+        # Managers file state
+        self.managers_path: Optional[Path] = None
+        self.managers_data: Optional[bytearray] = None
+        self.man_rec_size: Optional[int] = None
+        self.current_manager_index: Optional[int] = None
+
+        # Team-tab crest editor state (must be initialised before UI build)
+        self.icons_path: Optional[Path] = None
+        self.icons_bytes: Optional[bytearray] = None
+        self.icons_bytes_original: Optional[bytes] = None
+        self._crest_editing_active = False
+        self._crest_source_present = False   # PNG or AI imported into editor session
+        self._crest_ai_source_present = False
+        self._crest_modified = False
+        self._crest_png_imported = False
+        self._crest_ai_panel_open = False
+        self._crest_current_tile_index: Optional[int] = None
+        self._crest_ui_ready = False
+        
+        # Unified Game Database mode (autoload TEAM1/TEAM2 + PLAYER1/PLAYER2, unified team list)
+        self.db_mode: bool = False
+        self.db_team1_path: Optional[Path] = None
+        self.db_team2_path: Optional[Path] = None
+        self.db_team1_data: Optional[bytearray] = None
+        self.db_team2_data: Optional[bytearray] = None
+        self.db_player1_path: Optional[Path] = None
+        self.db_player2_path: Optional[Path] = None
+        self.db_player1_data: Optional[bytearray] = None
+        self.db_player2_data: Optional[bytearray] = None
+        
+        self.db_indicator_var = tk.StringVar(value="Base Game")
+
+        self._build_ui()
+        # Auto-load common DATA files from the working directory (QoL)
+        try:
+            self.root.after(200, self._autoload_startup_files)
+        except Exception:
+            pass
+
+
+    def _find_clubs_dat(self) -> Optional[Path]:
+        here = Path(__file__).resolve().parent
+        for p in [here / "CLUBS.DAT", Path.cwd() / "CLUBS.DAT"]:
+            if p.exists():
+                return p
+        # support sandbox path
+        p = Path("/mnt/data/CLUBS.DAT")
+        if p.exists():
+            return p
+        return None
+
+    # ---- Crest helpers (Team tab) ----
+    def _find_icons_chr(self, base_dir: Optional[Path]) -> Optional[Path]:
+        """Try to locate ICONS.CHR next to TEAM*.DAT or next to the script."""
+        try:
+            candidates = []
+            if base_dir:
+                candidates += [base_dir / "ICONS.CHR", base_dir / "icons.chr"]
+            here = Path(__file__).resolve().parent
+            candidates += [here / "ICONS.CHR", here / "icons.chr", Path.cwd() / "ICONS.CHR", Path.cwd() / "icons.chr"]
+            for p in candidates:
+                if p.exists():
+                    return p
+        except Exception:
+            pass
+        return None
+
+    def _load_icons_chr(self, path: Path) -> bool:
+        try:
+            data = path.read_bytes()
+            self.icons_path = path
+            self.icons_bytes_original = data
+            self.icons_bytes = bytearray(data)
+            return True
+        except Exception as e:
+            messagebox.showerror("ICONS.CHR", f"Failed to load ICONS.CHR:\n{e}")
+            return False
+
+    @staticmethod
+    def _norm_team_name(name: str) -> str:
+        s = (name or "").strip().upper()
+        s = re.sub(r"\s+", " ", s)
+        s = s.replace("MANCHESTER UTD", "MAN UNITED")
+        s = s.replace("MAN UTD", "MAN UNITED")
+        s = s.replace("COVENTRY CITY", "COVENTRY")
+        s = s.replace("BLACKBURN R", "BLACKBURN ROV")
+        s = s.replace("LEICESTER", "LEICESTER CITY")
+        s = s.replace("WOLVERHAMPTON", "WOLVES")
+        s = s.replace("OXFORD UNITED", "OXFORD UTD")
+        s = s.replace("WEST BROMWICH", "WEST BROM")
+        s = s.replace("CRYSTAL PAL", "CRYSTAL PALACE")
+        s = s.replace("NOTT FOREST", "NOTTINGHAM FOREST")
+        s = s.replace("BOLTON WNDRS", "BOLTON WANDERERS")
+        s = s.replace("BOLTON WANDR", "BOLTON WANDERERS")
+        return s
+
+    def _build_team_to_icons_index_map(self) -> dict:
+        # Use explicit mapping table to avoid name-normalisation edge cases
+        return dict(TEAM_INDEX_TO_ICON_INDEX)
+
+    def _current_team_index(self) -> Optional[int]:
+        """Return the canonical TeamSlotID for the currently selected team.
+
+        Prefer the team combobox index (stable even if names change/duplicate), and only
+        fall back to name lookup if needed.
+        """
+        try:
+            # Preferred: current index from the team selector
+            if hasattr(self, "team_combo"):
+                idx = int(self.team_combo.current())
+                if idx >= 0:
+                    return idx
+
+            # Fallback: lookup by current_club string (legacy)
+            if not self.current_club or not self.playable_clubs:
+                return None
+            names = [c[0] for c in self.playable_clubs]
+            return names.index(self.current_club)
+        except Exception as e:
+            TeamNameConfig.last_error = str(e)
+            return None
+
+    def _crest_icon_index_for_club(self, club: str) -> int:
+        """Return ICONS.CHR tile index for a given club name using the EXE crest order list (name-based, not team-index-based)."""
+        try:
+            name = (club or "").strip().upper()
+            # Normalise: remove punctuation and collapse spaces
+            name = re.sub(r"[^A-Z0-9 ]+", " ", name)
+            name = " ".join(name.split())
+            # Canonical EXE crest order (0-based indices)
+            exe_order = [
+                "ARSENAL", "CRYSTAL PAL", "NORWICH CITY", "ASTON VILLA", "NOTT FOREST",
+                "LIVERPOOL", "SHEFFIELD W", "Q P R", "TOTTENHAM", "SHEFFIELD U",
+                "EVERTON", "COVENTRY", "LEEDS UNITED", "NOTTS COUNTY", "MAN UNITED",
+                "OLDHAM ATHL", "WIMBLEDON", "CHELSEA", "WEST HAM", "MAN CITY",
+                "SOUTHAMPTON", "LUTON TOWN", "BIRMINGHAM", "CHARLTON ATH", "GRIMSBY TOWN",
+                "NEWCASTLE", "OXFORD UTD", "BRISTOL CITY", "WOLVES", "SOUTHEND UTD",
+                "SUNDERLAND", "PORTSMOUTH", "BARNSLEY", "LEICESTER C", "BLACKBURN R",
+                "TRANMERE ROV", "MILLWALL", "DERBY COUNTY", "WEST BROM", "MIDDLESBRO",
+                "SWINDON TOWN", "BOLTON WNDRS", "PETERBOROUGH", "IPSWICH TOWN", "STOKE CITY", "WATFORD",
+            ]
+            # Build map once
+            if not hasattr(self, "_exe_crest_name_to_idx"):
+                self._exe_crest_name_to_idx = {n: i for i, n in enumerate(exe_order)}
+            m = self._exe_crest_name_to_idx
+            # Common normalisations between UI club names and EXE names
+            aliases = {
+                "MANCHESTER UTD": "MAN UNITED",
+                "MAN UTD": "MAN UNITED",
+                "MANCHESTER UNITED": "MAN UNITED",
+                "QPR": "Q P R",
+                "SHEFFIELD WED": "SHEFFIELD W",
+                "SHEFFIELD WEDNESDAY": "SHEFFIELD W",
+                "SHEFFIELD UTD": "SHEFFIELD U",
+                "SHEFFIELD UNITED": "SHEFFIELD U",
+                "WOLVERHAMPTON": "WOLVES",
+                "WOLVERHAMPTON WANDERERS": "WOLVES",
+                "WEST BROMWICH": "WEST BROM",
+                "WEST BROMWICH ALBION": "WEST BROM",
+                "MIDDLESBROUGH": "MIDDLESBRO",
+                "CRYSTAL PALACE": "CRYSTAL PAL",
+                "CHARLTON": "CHARLTON ATH",
+                "CHARLTON ATHLETIC": "CHARLTON ATH",
+                "OLDHAM ATH": "OLDHAM ATHL",
+                "OLDHAM ATHLETIC": "OLDHAM ATHL",
+                "NOTTINGHAM FOREST": "NOTT FOREST",
+                "OXFORD UNITED": "OXFORD UTD",
+                "TRANMERE ROVERS": "TRANMERE ROV",
+                "BOLTON WANDERERS": "BOLTON WNDRS",
+                "PETERBOROUGH UNITED": "PETERBOROUGH",
+                "LEICESTER": "LEICESTER C",
+            
+                "BIRMINGHAM CITY": "BIRMINGHAM",
+                "BIRMINGHAM C": "BIRMINGHAM",
+                "WEST BROM A": "WEST BROM",
+                "WEST BROM ALBION": "WEST BROM",
+                "WEST BROMWICH A": "WEST BROM",
+                "BOLTON": "BOLTON WNDRS",
+                "BOLTON WANDRS": "BOLTON WNDRS",
+                "BOLTON WNDRS": "BOLTON WNDRS",
+                "IPSWICH": "IPSWICH TOWN",
+                "PETERBOROUGH": "PETERBOROUGH",
+                "BOLTON WANDERER": "BOLTON WNDRS",
+                "BOLTON WANDR": "BOLTON WNDRS",
+            }
+            key = aliases.get(name, name)
+            if key in m:
+                return int(m[key])
+            # Fallback: try startswith/contains matching for common truncations
+            for ex, idx in m.items():
+                if ex == key:
+                    return int(idx)
+                if ex.startswith(key) or key.startswith(ex) or (key in ex) or (ex in key):
+                    return int(idx)
+            try:
+                self._log_status(f"Crest name not mapped: {club} -> {key}")
+            except Exception:
+                pass
+            return 0
+        except Exception:
+            return 0
+
+    def _crest_tile_index_for_current_team(self) -> Optional[int]:
+        """Return crest tile index for the currently selected club (name-based EXE mapping)."""
+        try:
+            club = getattr(self, "current_club", None) or self.team_var.get()
+            return self._crest_icon_index_for_club(club)
+        except Exception:
+            return 0
+
+    def _extract_crest_pixels(self, tile_index: int, src: bytes) -> bytes:
+        rec_stride = 5146
+        rec_header = 4
+        w, h = 78, 64
+        rec_start = tile_index * rec_stride
+        pix_start = rec_start + rec_header
+        pix_len = w * h
+        if pix_start + pix_len > len(src):
+            raise ValueError("Crest tile out of range for ICONS.CHR")
+        return src[pix_start:pix_start + pix_len]
+
+
+    def _write_crest_pixels(self, tile_index: int, dst: bytearray, pixels: bytes) -> None:
+        """Write 78×64 indexed pixels into the given ICONS.CHR buffer at the specified tile index."""
+        rec_stride = 5146
+        rec_header = 4
+        w, h = 78, 64
+        rec_start = tile_index * rec_stride
+        pix_start = rec_start + rec_header
+        pix_len = w * h
+        if len(pixels) != pix_len:
+            raise ValueError(f"Unexpected crest pixel length: {len(pixels)} (expected {pix_len})")
+        if pix_start + pix_len > len(dst):
+            raise ValueError("Crest tile out of range for ICONS.CHR")
+        dst[pix_start:pix_start + pix_len] = pixels
+
+
+
+    def export_team_crest_png(self):
+        """Teams tab: Export the current team's crest (AFTER/working) as a paletted PNG (index-preserving)."""
+        from tkinter import filedialog, messagebox
+        if not PIL_AVAILABLE or Image is None:
+            messagebox.showerror("Export crest", "PNG export requires Pillow.\n\nInstall with:\n  pip install pillow")
+            return
+        tile = self._crest_tile_index_for_current_team()
+        if tile is None:
+            messagebox.showerror("Export crest", "No crest tile selected for current team.")
+            return
+
+        # Prefer team name for filename, fall back to tile index.
+        try:
+            team_name = str(self.team_var.get() or "").strip().replace(" ", "_")
+        except Exception:
+            team_name = ""
+        tw, th = 78, 64
+        initial = f"{team_name}_crest_{int(tile):02d}_{tw}x{th}.png" if team_name else f"crest_{int(tile):02d}_{tw}x{th}.png"
+
+        p = filedialog.asksaveasfilename(
+            title="Export crest as PNG",
+            defaultextension=".png",
+            initialfile=initial,
+            filetypes=[("PNG", "*.png")],
+        )
+        if not p:
+            return
+
+        try:
+            px = self._extract_crest_pixels(int(tile), bytes(self.icons_bytes))
+            img = Image.frombytes("P", (tw, th), px)
+
+            pal64 = list(getattr(self, "crest_palette_64", None) or CREST_TEMPLATE_64)
+            if len(pal64) < 64:
+                pal64 += [(0, 0, 0)] * (64 - len(pal64))
+            pal = pal64[:64] + [(0, 0, 0)] * (256 - 64)
+            flat = []
+            for r, g, b in pal:
+                flat.extend([int(r) & 255, int(g) & 255, int(b) & 255])
+            img.putpalette(flat)
+            img.save(p, format="PNG")
+        except Exception as e:
+            messagebox.showerror("Export crest", f"Failed to export PNG:\n{e}")
+
+    def import_team_crest_png(self):
+        """Teams tab: Import an indexed (mode 'P') 78×64 PNG into the current team's crest tile (in-memory only)."""
+        from tkinter import filedialog, messagebox
+        if not PIL_AVAILABLE or Image is None:
+            messagebox.showerror("Import crest", "PNG import requires Pillow.\n\nInstall with:\n  pip install pillow")
+            return
+        tile = self._crest_tile_index_for_current_team()
+        if tile is None:
+            messagebox.showerror("Import crest", "No crest tile selected for current team.")
+            return
+
+        p = filedialog.askopenfilename(
+            title="Import crest from PNG (indexed)",
+            filetypes=[("PNG", "*.png"), ("All files", "*.*")],
+        )
+        if not p:
+            return
+
+        try:
+            img = Image.open(p)
+            # We require paletted PNG so indices are preserved.
+            if img.mode != "P":
+                messagebox.showerror("Import crest", "PNG must be indexed (mode 'P').\nExport a crest PNG from the editor to get a correct template.")
+                return
+            if img.size != (78, 64):
+                messagebox.showerror("Import crest", f"PNG must be 78×64 pixels.\nGot {img.size[0]}×{img.size[1]}.")
+                return
+
+            px = bytes(img.tobytes())  # indices
+            if len(px) != 78 * 64:
+                messagebox.showerror("Import crest", "PNG pixel data size is invalid.")
+                return
+
+            # Write into working ICONS buffer only.
+            self._write_crest_pixels(int(tile), self.icons_bytes, px)
+            self._crest_modified = True
+            self._crest_ai_source_present = False  # PNG import is not AI source
+            self._crest_png_imported = True
+            # If we were not already editing, enter editing so user sees BEFORE/AFTER.
+            if not getattr(self, "_crest_editing_active", False):
+                self._crest_editing_active = True
+                self._update_crest_controls_state()
+
+            # Hide Panel 2 after import; to change import-time settings user must Revert and re-import.
+            try:
+                if getattr(self, "_ai_import_settings", None) is not None:
+                    self._ai_import_settings.grid_remove()
+            except Exception:
+                pass
+            self._ai_panel2_shown = False
+
+            # Refresh previews + badge
+            self._update_team_crest_previews()
+            self._update_crest_status_badge()
+        except Exception as e:
+            messagebox.showerror("Import crest", f"Failed to import PNG:\n{e}")
+
+    def _on_ai_import_crest_clicked(self):
+        """Teams tab: reveal Panel 2 and import an AI crest into the current team's ICONS.CHR tile (in-memory only)."""
+        from tkinter import filedialog, messagebox
+        try:
+            if not getattr(self, "_crest_editing_active", False):
+                return
+
+            if getattr(self, "_ai_panel2_shown", False) is False and getattr(self, "_ai_import_settings", None) is not None:
+                self._ai_panel2_shown = True
+                try:
+                    self._ai_import_settings.grid()
+                except Exception:
+                    pass
+
+            fp = filedialog.askopenfilename(
+                title="Import AI crest image",
+                filetypes=[("Image files", "*.png;*.jpg;*.jpeg;*.bmp;*.gif"), ("All files", "*.*")]
+            )
+            if not fp:
+                self._update_crest_controls_state()
+                return
+
+            from PIL import Image
+            img = Image.open(fp)
+            if img.mode not in ("RGB", "RGBA"):
+                img = img.convert("RGBA") if "A" in img.getbands() else img.convert("RGB")
+            img_rgb = img.convert("RGB")
+
+            # Cache original RGB so we can re-run the pipeline later via "Preview Changes" (future patch).
+            self._ai_last_original_rgb = img_rgb.copy()
+
+            # Generate 78×64 indexed pixels using current Panel 2 options (master indices enforced).
+            tw, th, pixels = self._ai_generate_crest_indices_from_rgb(img_rgb)
+
+            tile = self._crest_tile_index_for_current_team()
+            if tile is None:
+                raise ValueError("No crest tile selected for current team.")
+
+            # Ensure ICONS buffers exist
+            if self.icons_bytes_original is None:
+                self._update_team_crest_previews()  # triggers lazy load
+            if self.icons_bytes is None:
+                self.icons_bytes = bytearray(self.icons_bytes_original or b"")
+
+            # Write into working buffer only
+            self._write_crest_pixels(int(tile), self.icons_bytes, pixels)
+
+            self._crest_source_present = True
+            self._crest_ai_source_present = True
+            self._crest_png_imported = False
+            self._crest_modified = True
+            # Hide Panel 2 after import; to change import-time settings user must Revert and re-import.
+            try:
+                if getattr(self, "_ai_import_settings", None) is not None:
+                    self._ai_import_settings.grid_remove()
+            except Exception:
+                pass
+            self._ai_panel2_shown = False
+
+            self._update_crest_controls_state()
+            self._update_team_crest_previews()
+            try:
+                if hasattr(self, "root") and self.root is not None:
+                    self.root.config(cursor="")
+            except Exception:
+                pass
+
+        except Exception as e:
+            try:
+                messagebox.showerror("Import AI crest", f"Failed to import crest image:\n{e}")
+            except Exception:
+                pass
+            self._update_crest_controls_state()
+
+    def _photo_from_indexed(self, pixels: bytes, w: int, h: int, scale: int = 4) -> "tk.PhotoImage":
+        base_pal = self._palette256()
+        pal = self._with_crest_palette(base_pal) if getattr(self, "crest_palette_on", None) and self.crest_palette_on.get() else base_pal
+        if scale and scale != 1:
+            w2, h2 = w * scale, h * scale
+            scaled = bytearray(w2 * h2)
+            for y in range(h):
+                row = pixels[y*w:(y+1)*w]
+                exp = bytearray()
+                for px in row:
+                    exp.extend([px]*scale)
+                for sy in range(scale):
+                    dy = y*scale + sy
+                    di = dy*w2
+                    scaled[di:di+w2] = exp
+            ppm = self._ppm_from_indexed(bytes(scaled), w2, h2, pal)
+        else:
+            ppm = self._ppm_from_indexed(pixels, w, h, pal)
+        return tk.PhotoImage(data=ppm)
+
+    def _crest_auto_revert(self):
+        self._crest_editing_active = False
+        self._crest_source_present = False
+        self._crest_ai_source_present = False
+        self._crest_modified = False
+        self._crest_ai_panel_open = False
+        self._crest_current_tile_index = None
+        if getattr(self, "_crest_after_frame", None):
+            self._crest_after_frame.grid_remove()
+        if getattr(self, "_crest_ai_panel", None):
+            self._crest_ai_panel.grid_remove()
+        self._update_crest_controls_state()
+
+    def _update_team_crest_previews(self):
+        if not getattr(self, "_crest_ui_ready", False):
+            return
+        # Ensure master palette override is active for crest previews
+        try:
+            if getattr(self, "crest_palette_64", None) is None or len(getattr(self, "crest_palette_64", [])) < 64:
+                self._autoload_master_palette_for_crests()
+        except Exception:
+            pass
+        try:
+            self.crest_palette_on.set(True)
+        except Exception:
+            pass
+
+        tile = self._crest_tile_index_for_current_team()
+        self._crest_current_tile_index = tile
+        if tile is None:
+            return
+
+        # lazy load ICONS if missing
+        if self.icons_bytes_original is None:
+            base_dir = self.team_path.parent if getattr(self, "team_path", None) else None
+            ip = self._find_icons_chr(base_dir)
+            if ip:
+                self._load_icons_chr(ip)
+
+        if self.icons_bytes_original is None:
+            return
+
+        try:
+            before_px = self._extract_crest_pixels(tile, self.icons_bytes_original)
+            self._crest_before_img = self._photo_from_indexed(before_px, 78, 64, scale=4)
+            self._crest_before_canvas.delete("all")
+            self._crest_before_canvas.create_image(0, 0, anchor="nw", image=self._crest_before_img)
+        except Exception:
+            pass
+
+        if self._crest_editing_active and self.icons_bytes is not None:
+            try:
+                after_px = self._extract_crest_pixels(tile, bytes(self.icons_bytes))
+                self._crest_after_img = self._photo_from_indexed(after_px, 78, 64, scale=4)
+                self._crest_after_canvas.delete("all")
+                self._crest_after_canvas.create_image(0, 0, anchor="nw", image=self._crest_after_img)
+            except Exception:
+                pass
+
+        self._update_crest_controls_state()
+
+    def _update_crest_controls_state(self):
+        if not getattr(self, "_crest_ui_ready", False):
+            return
+        viewing = not self._crest_editing_active
+        # Panel 2 visibility + lock state (AI Import Settings)
+        try:
+            if getattr(self, "_ai_import_settings", None) is not None:
+                if self._crest_editing_active and getattr(self, "_ai_panel2_shown", False):
+                    try:
+                        self._ai_import_settings.grid()
+                    except Exception:
+                        pass
+                else:
+                    try:
+                        self._ai_import_settings.grid_remove()
+                    except Exception:
+                        pass
+
+                # Lock import-time settings once an AI crest has been imported
+                locked = bool(getattr(self, "_crest_ai_source_present", False))
+                st = "disabled" if locked else "readonly"
+                try:
+                    self._ai_layout_combo.configure(state=st)
+                    self._ai_bg_detect_combo.configure(state=st)
+                except Exception:
+                    pass
+                try:
+                    if locked:
+                        self._ai_bg_tol.state(["disabled"])
+                    else:
+                        self._ai_bg_tol.state(["!disabled"])
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+        can_edit = (self._crest_tile_index_for_current_team() is not None)
+        try:
+            self._btn_edit_crest.configure(state=("normal" if can_edit else "disabled"))
+        except Exception:
+            pass
+
+        # Update primary crest button label depending on stage
+        try:
+            if viewing:
+                self._btn_edit_crest.configure(text="Edit Crest")
+            else:
+                self._btn_edit_crest.configure(text=("Save Changes" if getattr(self, "_crest_modified", False) else "Done"))
+        except Exception:
+            pass
+
+        # Update crest status badge
+        try:
+            if getattr(self, "_crest_modified", False):
+                self._crest_status_var.set("Modified (Unsaved)")
+            elif getattr(self, "_crest_ai_source_present", False):
+                self._crest_status_var.set("AI Import")
+            else:
+                self._crest_status_var.set("Disk")
+        except Exception:
+            pass
+
+        if viewing:
+            # Hide edit-mode tools until the user explicitly enters crest editing
+            try:
+                if getattr(self, "_crest_btns_edit", None) is not None:
+                    self._crest_btns_edit.pack_forget()
+            except Exception:
+                pass
+            try:
+                self._crest_after_frame.grid_remove()
+            except Exception:
+                pass
+            # Hide Panel 3 in view mode
+            try:
+                if getattr(self, "_crest_refine_panel", None) is not None:
+                    self._crest_refine_panel.grid_remove()
+            except Exception:
+                pass
+            return
+
+        try:
+            self._crest_after_frame.grid()
+        except Exception:
+            pass
+
+        # Show edit-mode tools
+        try:
+            if getattr(self, "_crest_btns_edit", None) is not None and not self._crest_btns_edit.winfo_ismapped():
+                self._crest_btns_edit.pack(side=tk.LEFT, padx=(8, 0))
+        except Exception:
+            pass
+
+        # Crest actions in edit mode
+        imported_any = bool(getattr(self, "_crest_png_imported", False)) or bool(getattr(self, "_crest_ai_source_present", False))
+
+        # Import buttons become unavailable after *any* import (PNG or AI) until the user clicks Revert Changes.
+        try:
+            if getattr(self, "_btn_import_png", None) is not None:
+                self._btn_import_png.configure(state=("disabled" if imported_any else "normal"))
+        except Exception:
+            pass
+        try:
+            if getattr(self, "_btn_import_ai", None) is not None:
+                self._btn_import_ai.configure(state=("disabled" if imported_any else "normal"))
+        except Exception:
+            pass
+
+        # Other actions remain available while editing.
+        for btn_name in ["_btn_export_png", "_btn_preview_crest", "_btn_revert_crest"]:
+            b = getattr(self, btn_name, None)
+            if b is not None:
+                try:
+                    b.configure(state="normal")
+                except Exception:
+                    pass
+
+
+        # Panel 3 (Post-Import Refinement) — visible in edit mode, enabled only after AI import.
+        try:
+            if getattr(self, "_crest_refine_panel", None) is not None:
+                have_indexed = bool(getattr(self, "_crest_ai_source_present", False)) or bool(getattr(self, "_crest_png_imported", False))
+                if have_indexed:
+                    self._crest_refine_panel.grid()
+                else:
+                    self._crest_refine_panel.grid_remove()
+                st = "normal" if have_indexed else "disabled"
+                for w in getattr(self, "_crest_refine_widgets", []):
+                    try:
+                        w.configure(state=st)
+                    except Exception:
+                        try:
+                            w.state(["!disabled"] if have_indexed else ["disabled"])
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+
+        # Preview is only meaningful once we have a cached AI source.
+        try:
+            have_indexed = bool(getattr(self, "_crest_ai_source_present", False)) or bool(getattr(self, "_crest_png_imported", False))
+            can_preview = (bool(getattr(self, "_crest_ai_source_present", False)) and getattr(self, "_ai_last_original_rgb", None) is not None) or bool(getattr(self, "_crest_png_imported", False))
+            if getattr(self, "_btn_preview_crest", None) is not None:
+                self._btn_preview_crest.configure(state=("normal" if can_preview else "disabled"))
+        except Exception:
+            pass
+
+
+    def _update_crest_status_badge(self):
+        """Update the small read-only crest status label (Disk / AI Import / Modified)."""
+        if not hasattr(self, 'crest_status_var'):
+            return
+        try:
+            if getattr(self, '_crest_modified', False):
+                self.crest_status_var.set('Modified (Unsaved)')
+            elif getattr(self, '_crest_ai_source_present', False):
+                self.crest_status_var.set('AI Import')
+            else:
+                self.crest_status_var.set('Disk')
+        except Exception:
+            pass
+
+
+    def _reset_crest_panel_state(self):
+        """Reset Panel 2/3 UI variables to defaults so hidden panels don't 'remember' prior settings."""
+        # Panel 2 (AI Import Settings) defaults
+        try:
+            if hasattr(self, "ai_layout_var") and self.ai_layout_var is not None:
+                self.ai_layout_var.set("Auto")
+            if hasattr(self, "ai_bg_detect_var") and self.ai_bg_detect_var is not None:
+                self.ai_bg_detect_var.set("No Change")
+            if hasattr(self, "ai_bg_tol_var") and self.ai_bg_tol_var is not None:
+                self.ai_bg_tol_var.set(30)
+        except Exception:
+            pass
+
+        # Panel 3 (Post-Import Refinement) defaults (Teams-tab vars)
+        try:
+            if hasattr(self, "_bg_choice") and self._bg_choice is not None:
+                self._bg_choice.set("No Change")
+            if hasattr(self, "_chk_simplify_var") and self._chk_simplify_var is not None:
+                self._chk_simplify_var.set(False)
+            if hasattr(self, "_simplify_n") and self._simplify_n is not None:
+                self._simplify_n.set("12")
+            if hasattr(self, "_chk_speckle_var") and self._chk_speckle_var is not None:
+                self._chk_speckle_var.set(False)
+            if hasattr(self, "_speckle_strength") and self._speckle_strength is not None:
+                self._speckle_strength.set("Low")
+        except Exception:
+            pass
+
+        # Keep Maps-tab refinement vars aligned too (safe no-ops if absent)
+        try:
+            if hasattr(self, "ai_simplify_colours_var") and self.ai_simplify_colours_var is not None:
+                self.ai_simplify_colours_var.set(False)
+            if hasattr(self, "ai_simplify_n_var") and self.ai_simplify_n_var is not None:
+                self.ai_simplify_n_var.set(12)
+            if hasattr(self, "ai_despeckle_var") and self.ai_despeckle_var is not None:
+                self.ai_despeckle_var.set(False)
+            if hasattr(self, "ai_despeckle_strength_var") and self.ai_despeckle_strength_var is not None:
+                self.ai_despeckle_strength_var.set("Low")
+        except Exception:
+            pass
+
+    def _enter_crest_edit_mode(self):
+        # Reset panel state each session
+        self._reset_crest_panel_state()
+        self._crest_editing_active = True
+        self._crest_source_present = False
+        self._crest_ai_source_present = False
+        self._crest_modified = False        # Panel 2 (AI Import Settings) is visible/editable as soon as user enters Edit Crest.
+        self._ai_panel2_shown = True
+        try:
+            if getattr(self, "_ai_import_settings", None) is not None:
+                self._ai_import_settings.grid()
+                # Ensure Panel 2 controls are editable at this stage (import-time settings).
+                for w in self._ai_import_settings.winfo_children():
+                    try:
+                        w.configure(state="normal")
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+        if self.icons_bytes_original is not None:
+            self.icons_bytes = bytearray(self.icons_bytes_original)
+        self._update_crest_controls_state()
+        self._update_team_crest_previews()
+
+    def _revert_crest_edits(self):
+        # Reset panel state so hidden panels don't retain old settings
+        self._reset_crest_panel_state()
+        if self.icons_bytes_original is not None:
+            self.icons_bytes = bytearray(self.icons_bytes_original)
+        self._crest_source_present = False
+        self._crest_ai_source_present = False
+        self._crest_modified = False
+        self._crest_png_imported = False        # Panel 2 (AI Import Settings) is visible/editable as soon as user enters Edit Crest.
+        self._ai_panel2_shown = True
+        try:
+            if getattr(self, "_ai_import_settings", None) is not None:
+                self._ai_import_settings.grid()
+                # Ensure Panel 2 controls are editable at this stage (import-time settings).
+                for w in self._ai_import_settings.winfo_children():
+                    try:
+                        w.configure(state="normal")
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+        try:
+            if getattr(self, "_crest_refine_panel", None) is not None:
+                self._crest_refine_panel.grid_remove()
+        except Exception:
+            pass
+        # Reset cached RGB so Preview Changes cannot operate on stale data
+        try:
+            self._ai_last_original_rgb = None
+        except Exception:
+            pass
+        self._update_crest_controls_state()
+        self._update_team_crest_previews()
+
+    def _on_edit_crest_primary_clicked(self):
+        """Primary crest button: enter edit mode, or (in edit mode) save changes + exit / done."""
+        if not getattr(self, "_crest_editing_active", False):
+            self._enter_crest_edit_mode()
+            return
+
+        # In edit mode: if modified, commit via global DB save, then exit edit mode.
+        if getattr(self, "_crest_modified", False):
+            try:
+                self._save_current_database()
+                # Refresh "disk" snapshot for BEFORE preview / future edits
+                if getattr(self, "icons_bytes", None) is not None:
+                    self.icons_bytes_original = bytes(self.icons_bytes)
+            except Exception:
+                pass
+
+        # Exit edit mode (keep working buffer as-is; explicit DB save already handled above)
+        self._reset_crest_panel_state()
+        self._crest_editing_active = False
+        self._crest_source_present = False
+        self._crest_ai_source_present = False
+        self._crest_modified = False
+        self._ai_panel2_shown = False
+        try:
+            self._ai_last_original_rgb = None
+        except Exception:
+            pass
+        try:
+            if getattr(self, "_ai_import_settings", None) is not None:
+                self._ai_import_settings.grid_remove()
+        except Exception:
+            pass
+
+        try:
+            self._update_crest_controls_state()
+            self._update_team_crest_previews()
+        except Exception:
+            pass
+
+    def _preview_crest_edits(self):
+        """Apply crest changes in memory and refresh the Teams-tab AFTER preview.
+
+        - If an AI source is present (cached RGB), we re-run the AI pipeline and then apply Panel 3 refinement.
+        - If a PNG crest was imported (indexed), we apply Panel 3 refinement directly to the current indexed crest.
+        """
+        from tkinter import messagebox
+        import threading
+
+        if not getattr(self, "_crest_editing_active", False):
+            return
+
+        tile = self._crest_tile_index_for_current_team()
+        if tile is None:
+            return
+
+        ai_mode = bool(getattr(self, "_crest_ai_source_present", False)) and getattr(self, "_ai_last_original_rgb", None) is not None
+        png_mode = bool(getattr(self, "_crest_png_imported", False))
+
+        if not ai_mode and not png_mode:
+            return
+
+        # Disable button + show busy cursor
+        try:
+            if hasattr(self, "_btn_preview_crest"):
+                self._btn_preview_crest.configure(state="disabled")
+        except Exception:
+            pass
+        try:
+            if hasattr(self, "root") and self.root is not None:
+                self.root.config(cursor="watch")
+                self.root.update_idletasks()
+        except Exception:
+            pass
+
+        # Capture Panel 3 options on the UI thread (avoid Tk var access from worker thread)
+        try:
+            _p3_bg_choice = str(getattr(self, "_bg_choice", None).get()) if getattr(self, "_bg_choice", None) is not None else "No Change"
+        except Exception:
+            _p3_bg_choice = "No Change"
+        try:
+            _p3_simplify_on = bool(getattr(self, "_chk_simplify_var", None).get()) if getattr(self, "_chk_simplify_var", None) is not None else False
+        except Exception:
+            _p3_simplify_on = False
+        try:
+            _p3_simplify_n = int(getattr(self, "_simplify_n", None).get()) if getattr(self, "_simplify_n", None) is not None else 12
+        except Exception:
+            _p3_simplify_n = 12
+        try:
+            _p3_speck_on = bool(getattr(self, "_chk_speckle_var", None).get()) if getattr(self, "_chk_speckle_var", None) is not None else False
+        except Exception:
+            _p3_speck_on = False
+        try:
+            _p3_speck_strength = str(getattr(self, "_speckle_strength", None).get()) if getattr(self, "_speckle_strength", None) is not None else "Low"
+        except Exception:
+            _p3_speck_strength = "Low"
+
+        # Cache tol on UI thread too
+        try:
+            _tol = int(getattr(self, 'ai_bg_tol_var', None).get()) if getattr(self, 'ai_bg_tol_var', None) is not None else None
+        except Exception:
+            _tol = None
+
+        def worker():
+            try:
+                # Ensure we have working ICONS bytes to read/write
+                if self.icons_bytes_original is None:
+                    self._update_team_crest_previews()
+                if self.icons_bytes is None:
+                    self.icons_bytes = bytearray(self.icons_bytes_original or b"")
+
+                # Step 1: get base indexed pixels
+                if ai_mode:
+                    rgb = getattr(self, "_ai_last_original_rgb", None)
+                    tw, th, pixels = self._ai_generate_crest_indices_from_rgb(rgb)
+                    if not pixels:
+                        raise RuntimeError("AI import returned no pixels")
+                else:
+                    # PNG mode: refine current indexed crest directly
+                    pixels = bytearray(self._extract_crest_pixels(int(tile), bytes(self.icons_bytes)))
+                    tw, th = 78, 64
+
+                # Step 2: apply post-import refinement (Panel 3)
+                try:
+                    _tw, _th, refined = self._ai_generate_crest_indices_from_existing_indices(
+                        bytes(pixels),
+                        bg_choice=_p3_bg_choice,
+                        simplify_on=_p3_simplify_on,
+                        simplify_n=_p3_simplify_n,
+                        despeckle_on=_p3_speck_on,
+                        despeckle_strength=_p3_speck_strength,
+                        tol_override=_tol
+                    )
+                    if refined is not None and len(refined) == len(pixels):
+                        pixels = refined
+                except Exception:
+                    pass
+
+                def apply_on_ui_thread():
+                    try:
+                        self._write_crest_pixels(int(tile), self.icons_bytes, pixels)
+                        self._crest_source_present = True
+                        self._crest_modified = True
+                        # If we came from PNG import, we keep png_mode flag; if AI, keep AI flag.
+                        self._update_crest_controls_state()
+                        self._update_team_crest_previews()
+                    except Exception as e:
+                        try:
+                            messagebox.showerror("Preview Changes", f"Failed to preview crest changes:\n{e}")
+                        except Exception:
+                            pass
+                    finally:
+                        try:
+                            if hasattr(self, "root") and self.root is not None:
+                                self.root.config(cursor="")
+                        except Exception:
+                            pass
+                        try:
+                            # Recompute enable state rather than forcing normal
+                            self._update_crest_controls_state()
+                        except Exception:
+                            pass
+
+                try:
+                    if hasattr(self, "root") and self.root is not None:
+                        self.root.after(0, apply_on_ui_thread)
+                    else:
+                        apply_on_ui_thread()
+                except Exception:
+                    apply_on_ui_thread()
+
+            except Exception as e:
+                def show_err():
+                    try:
+                        messagebox.showerror("Preview Changes", f"Failed to preview crest changes:\n{e}")
+                    except Exception:
+                        pass
+                    finally:
+                        try:
+                            if hasattr(self, "root") and self.root is not None:
+                                self.root.config(cursor="")
+                        except Exception:
+                            pass
+                        try:
+                            self._update_crest_controls_state()
+                        except Exception:
+                            pass
+                try:
+                    if hasattr(self, "root") and self.root is not None:
+                        self.root.after(0, show_err)
+                    else:
+                        show_err()
+                except Exception:
+                    show_err()
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _save_current_crest_to_icons(self):
+        if not self.icons_path or self.icons_bytes is None:
+            return
+        try:
+            self.icons_path.write_bytes(bytes(self.icons_bytes))
+            self.icons_bytes_original = bytes(self.icons_bytes)
+            self._crest_modified = False
+            self.status_var.set("Crest saved to ICONS.CHR")
+            self._update_team_crest_previews()
+        except Exception as e:
+            messagebox.showerror("Save Crest", f"Failed to save ICONS.CHR:\n{e}")
+
+    def _teamtab_preview_cleanup(self):
+        if not self._crest_editing_active or self._crest_current_tile_index is None:
+            return
+        if self.icons_bytes is None:
+            return
+        tile = self._crest_current_tile_index
+        try:
+            # Configure for crests preset pipeline
+            self.map_preset_kind = "crests78x64"
+            self.map_w.set("78"); self.map_h.set("64")
+            self.map_record_header.set("4"); self.map_record_stride.set("5146")
+            self.map_tileset_mode.set(True)
+            self.crest_palette_on.set(True)
+            self.map_tile_index.set(str(tile))
+            self.map_bytes = bytes(self.icons_bytes)
+            # For post-import refinement preview, treat current working bytes as the "original" base.
+            self.map_bytes_original = bytes(self.icons_bytes)
+
+            # Map Team-tab options into existing options used by preview_map_changes
+
+
+            # Map Team-tab Panel 3 options into the variables used by preview_map_changes (Maps pipeline)
+
+
+            bg_choice_val = getattr(self, "_bg_choice", None).get() if getattr(self, "_bg_choice", None) is not None else "No Change"
+
+
+            simplify_on_val = bool(getattr(self, "_chk_simplify_var", None).get()) if getattr(self, "_chk_simplify_var", None) is not None else False
+
+
+            simplify_n_val = str(getattr(self, "_simplify_n", None).get()) if getattr(self, "_simplify_n", None) is not None else "12"
+
+
+            despeckle_on_val = bool(getattr(self, "_chk_speckle_var", None).get()) if getattr(self, "_chk_speckle_var", None) is not None else False
+
+
+            despeckle_strength_val = getattr(self, "_speckle_strength", None).get() if getattr(self, "_speckle_strength", None) is not None else "Low"
+
+
+
+            # Background override
+
+
+            if hasattr(self, "ai_bg_choice") and getattr(self, "ai_bg_choice", None) is not None:
+
+
+                try:
+
+
+                    self.ai_bg_choice.set(bg_choice_val)
+
+
+                except Exception:
+
+
+                    pass
+
+
+
+            # Simplify (support both legacy vars and current Maps vars)
+
+
+            if hasattr(self, "ai_simplify_colours_var") and getattr(self, "ai_simplify_colours_var", None) is not None:
+
+
+                try:
+
+
+                    self.ai_simplify_colours_var.set(bool(simplify_on_val))
+
+
+                except Exception:
+
+
+                    pass
+
+
+            if hasattr(self, "ai_simplify_n_var") and getattr(self, "ai_simplify_n_var", None) is not None:
+
+
+                try:
+
+
+                    self.ai_simplify_n_var.set(str(simplify_n_val))
+
+
+                except Exception:
+
+
+                    pass
+
+
+            # Older/alternate names (keep for compatibility)
+
+
+            if hasattr(self, "ai_simplify_on") and getattr(self, "ai_simplify_on", None) is not None:
+
+
+                try:
+
+
+                    self.ai_simplify_on.set(bool(simplify_on_val))
+
+
+                except Exception:
+
+
+                    pass
+
+
+            if hasattr(self, "ai_simplify_n") and getattr(self, "ai_simplify_n", None) is not None:
+
+
+                try:
+
+
+                    self.ai_simplify_n.set(str(simplify_n_val))
+
+
+                except Exception:
+
+
+                    pass
+
+
+
+            # Despeckle (support both legacy vars and current Maps vars)
+
+
+            if hasattr(self, "ai_despeckle_var") and getattr(self, "ai_despeckle_var", None) is not None:
+
+
+                try:
+
+
+                    self.ai_despeckle_var.set(bool(despeckle_on_val))
+
+
+                except Exception:
+
+
+                    pass
+
+
+            if hasattr(self, "ai_despeckle_strength_var") and getattr(self, "ai_despeckle_strength_var", None) is not None:
+
+
+                try:
+
+
+                    self.ai_despeckle_strength_var.set(str(despeckle_strength_val))
+
+
+                except Exception:
+
+
+                    pass
+
+
+            # Older/alternate names (keep for compatibility)
+
+
+            if hasattr(self, "ai_despeckle_on") and getattr(self, "ai_despeckle_on", None) is not None:
+
+
+                try:
+
+
+                    self.ai_despeckle_on.set(bool(despeckle_on_val))
+
+
+                except Exception:
+
+
+                    pass
+
+
+            if hasattr(self, "ai_despeckle_strength") and getattr(self, "ai_despeckle_strength", None) is not None:
+
+
+                try:
+
+
+                    self.ai_despeckle_strength.set(str(despeckle_strength_val))
+
+
+                except Exception:
+
+
+                    pass
+
+            self.preview_map_changes()  # updates self.map_bytes
+
+            if self.map_bytes:
+                self.icons_bytes = bytearray(self.map_bytes)
+                self._crest_source_present = True
+                self._crest_modified = True
+                self._update_team_crest_previews()
+        except Exception as e:
+            messagebox.showerror("Preview Changes", f"Failed to preview crest changes:\n{e}")
+    def _update_db_indicator(self):
+        """Update the read-only UI indicator showing which database is active."""
+        try:
+            src = getattr(self, 'db_source', 'none')
+            if src == 'base':
+                label = 'Base Game'
+            elif src.startswith('slot:'):
+                label = f"Save Slot {src.split(':',1)[1]}"
+            else:
+                label = 'Manual File'
+            if hasattr(self, 'db_indicator_var'):
+                self.db_indicator_var.set(label)
+        except Exception:
+            pass
+
+    def _log_status(self, msg: str):
+        """Update status bar (if visible) and print to console for debugging."""
+        try:
+            self.status_var.set(msg)
+            self._update_db_indicator()
+        except Exception:
+            pass
+        try:
+            print(msg)
+        except Exception:
+            pass
+
+
+    def _enter_manual_mode_clear_db(self, reason: str = ""):
+        """Manual file loads take precedence: exit DB mode and clear autoload buffers."""
+        try:
+            self.db_mode = False
+            self.db_source = "none"
+            self._update_db_indicator()
+            self.db_team1_path = self.db_team2_path = None
+            self.db_team1_data = self.db_team2_data = None
+            self.db_player1_path = self.db_player2_path = None
+            self.db_player1_data = self.db_player2_data = None
+            if reason:
+                self._log_status("Manual mode: " + reason)
+            else:
+                self._log_status("Manual mode: autoload buffers cleared")
+        except Exception:
+            pass
+
+    def _build_unified_team_list_from_all_clubs(self) -> list[str]:
+        """Build unified team dropdown list in ICONS order, using exact names from clubs.dat."""
+        icons_order = [
+            "ARSENAL", "CRYSTAL PAL", "NORWICH CITY", "ASTON VILLA", "NOTT FOREST", "LIVERPOOL",
+            "SHEFFIELD W", "Q P R", "TOTTENHAM", "SHEFFIELD U", "EVERTON", "COVENTRY",
+            "LEEDS UNITED", "NOTTS COUNTY", "MAN UNITED", "OLDHAM ATHL", "WIMBLEDON", "CHELSEA",
+            "WEST HAM", "MAN CITY", "SOUTHAMPTON", "LUTON TOWN", "BIRMINGHAM", "CHARLTON ATH",
+            "GRIMSBY TOWN", "NEWCASTLE", "OXFORD UTD", "BRISTOL CITY", "WOLVES", "SOUTHEND UTD",
+            "SUNDERLAND", "PORTSMOUTH", "BARNSLEY", "LEICESTER C", "BLACKBURN R",
+            "TRANMERE ROV", "MILLWALL", "DERBY COUNTY", "WEST BROM", "MIDDLESBRO",
+            "SWINDON TOWN", "BOLTON WNDRS", "PETERBOROUGH", "IPSWICH TOWN", "STOKE CITY", "WATFORD"
+        ]
+
+        def norm(s: str) -> str:
+            s = s.upper().strip()
+            s = s.replace("&", "AND").replace(".", "").replace("'", "")
+            s = s.replace(" ", "")
+            return s
+
+        name_lookup = {}
+        for (nm, rep, idx) in getattr(self, "all_clubs", []) or []:
+            if not nm:
+                continue
+            name_lookup[norm(nm)] = nm
+
+        def resolve(canon: str) -> Optional[str]:
+            c = canon.upper().strip()
+            if c == "Q P R":
+                c = "QPR"
+            k = norm(c)
+            if k in name_lookup:
+                return name_lookup[k]
+            alt_keys = []
+            if k == "NOTTFOREST":
+                alt_keys.append("NOTTINGHAMFOREST")
+            if k == "SHEFFIELDW":
+                alt_keys += ["SHEFFIELDWED", "SHEFFIELDWEDNESDAY"]
+            if k == "SHEFFIELDU":
+                alt_keys += ["SHEFFIELDUTD", "SHEFFIELDUNITED"]
+            if k == "MANUNITED":
+                alt_keys += ["MANCHESTERUTD", "MANCHESTERUNITED"]
+            if k == "MANCITY":
+                alt_keys += ["MANCHESTERCITY"]
+            if k == "LEICESTERC":
+                alt_keys += ["LEICESTER", "LEICESTERCITY"]
+            if k == "BLACKBURNR":
+                alt_keys += ["BLACKBURN", "BLACKBURNROVERS"]
+            if k == "TRANMEREROV":
+                alt_keys += ["TRANMERE", "TRANMEREROVERS"]
+            if k == "BOLTONWNDRS":
+                # Bolton appears as "BOLTON WNDRS" (EXE/SIDES) and "BOLTON WANDR" (15-char CLUBS.DAT/CLUBS.DAT variants)
+                alt_keys += ["BOLTON", "BOLTONWANDERERS", "BOLTONWANDR"]
+            if k == "MIDDLESBRO":
+                alt_keys += ["MIDDLESBROUGH"]
+            if k == "WESTBROM":
+                alt_keys += ["WESTBROMWICH", "WESTBROMWICHALBION"]
+            if k == "WOLVES":
+                alt_keys += ["WOLVERHAMPTON", "WOLVERHAMPTONWANDERERS"]
+            if k == "OXFORDUTD":
+                alt_keys += ["OXFORDUNITED"]
+            if k == "CHARLTONATH":
+                alt_keys += ["CHARLTON", "CHARLTONATHLETIC"]
+            if k == "OLDHAMATHL":
+                alt_keys += ["OLDHAM", "OLDHAMATH", "OLDHAMATHLETIC"]
+            if k == "NOTTSCOUNTY":
+                alt_keys += ["NOTTS", "NOTTSCOUNTYFC"]
+            for ak in alt_keys:
+                akn = norm(ak)
+                if akn in name_lookup:
+                    return name_lookup[akn]
+            for nk, real in name_lookup.items():
+                if nk.startswith(k) or k in nk:
+                    return real
+            return None
+
+        out = []
+        seen = set()
+        for canon in icons_order:
+            real = resolve(canon)
+            if real and real not in seen:
+                out.append(real)
+                seen.add(real)
+
+        if len(out) < 46:
+            allowed = set([c[0] for c in playable_clubs_for_league(self.all_clubs, "Premier League")] +
+                          [c[0] for c in playable_clubs_for_league(self.all_clubs, "1st Division")])
+            remaining = [nm for (nm, rep, idx) in getattr(self, "all_clubs", []) if nm and nm in allowed and nm not in seen]
+            out.extend(remaining)
+
+        return out
+
+    def _db_switch_active_for_team(self, club: str):
+        """In DB mode, route TEAM/PLAYER buffers (TEAM1 vs TEAM2, PLAYER1 vs PLAYER2) based on club league membership."""
+        try:
+            if not getattr(self, "db_mode", False):
+                return
+            pl = playable_clubs_for_league(self.all_clubs, "Premier League")
+            d1 = playable_clubs_for_league(self.all_clubs, "1st Division")
+            pl_names = {n for (n, rep, idx) in pl}
+            d1_names = {n for (n, rep, idx) in d1}
+
+            if club in pl_names:
+                if self.db_team1_data is not None:
+                    self.team_data = self.db_team1_data
+                    self.team_path = self.db_team1_path
+                    self.team_league_name = "Premier League"
+                if self.db_player1_data is not None:
+                    self.data = self.db_player1_data
+                    self.player_path = self.db_player1_path
+                    self.league_name = "Premier League"
+                    self.playable_clubs = pl
+                    self.squad_first_idx = PL_FIRST_IDX
+                    self.squad_last_idx = PL_LAST_IDX
+                    self.club_to_offset = {name: i * SQUAD_BYTES for i, (name, rep, idx) in enumerate(self.playable_clubs)}
+
+            elif club in d1_names:
+                if self.db_team2_data is not None:
+                    self.team_data = self.db_team2_data
+                    self.team_path = self.db_team2_path
+                    self.team_league_name = "1st Division"
+                if self.db_player2_data is not None:
+                    self.data = self.db_player2_data
+                    self.player_path = self.db_player2_path
+                    self.league_name = "1st Division"
+                    self.playable_clubs = d1
+                    self.squad_first_idx = DIV1_FIRST_IDX
+                    self.squad_last_idx = DIV1_LAST_IDX
+                    self.club_to_offset = {name: i * SQUAD_BYTES for i, (name, rep, idx) in enumerate(self.playable_clubs)}
+        except Exception:
+            pass
+
+    def _find_existing_case_insensitive(self, base: Path, names: list[str]) -> Optional[Path]:
+        """Return first existing file in base matching any name (case-insensitive)."""
+        try:
+            existing = {p.name.upper(): p for p in base.iterdir() if p.is_file()}
+            for n in names:
+                p = existing.get(str(n).upper())
+                if p is not None:
+                    return p
+        except Exception:
+            pass
+        return None
+
+    def _reload_db_mode_from_cwd(self):
+        """Re-enter DB mode by reloading TEAM1/2 + PLAYER1/2 + ICONS + palette from the working directory."""
+        try:
+            # Force a fresh reload of ICONS.CHR and MasterPalette.json when the user explicitly
+            # chooses "Load Base Game (DATA folder)".
+            try:
+                self.icons_path = None
+                self.icons_bytes_original = None
+                self.icons_bytes = None
+            except Exception:
+                pass
+            # Note: palette reload is already triggered inside _autoload_startup_files() via
+            # _autoload_master_palette_for_crests(). We do not clear crest_palette_64 here;
+            # if MasterPalette.json is missing we keep the currently loaded palette.
+
+            # Reuse the same loader used at startup
+            self._autoload_startup_files()
+            try:
+                self._log_status("DB mode: reloaded game database from folder")
+            except Exception:
+                pass
+        except Exception as e:
+            try:
+                self._log_status(f"DB mode reload failed: {e}")
+            except Exception:
+                pass
+
+    def _extract_save_slot_letter(self, p: Path) -> Optional[str]:
+        """Return save slot letter S/T/U/V if filename ends with it before .DAT (case-insensitive)."""
+        try:
+            m = re.search(r"([STUV])(?=\.DAT$)", p.name.upper())
+            return m.group(1) if m else None
+        except Exception as e:
+            TeamNameConfig.last_error = str(e)
+            return None
+
+    def _autoswitch_saved_slot_from_path(self, p: Path):
+        """If user manually opens a slotted file (…S/T/U/V.DAT), load the matching saved-slot files."""
+        slot = self._extract_save_slot_letter(Path(p))
+        if not slot:
+            return
+        base = Path(p).resolve().parent
+        self._log_status(f"Auto-switching save slot {slot}…")
+    
+        def find_one(name: str) -> Optional[Path]:
+            return self._find_existing_case_insensitive(base, [name])
+    
+        # TEAM1/TEAM2
+        try:
+            t1 = find_one(f"TEAM1{slot}.DAT")
+            if t1 is not None:
+                raw = Path(t1).read_bytes()
+                if len(raw) % TEAM_REC_SIZE == 0:
+                    self.db_team1_path = Path(t1); self.db_team1_data = bytearray(raw)
+        except Exception:
+            pass
+        try:
+            t2 = find_one(f"TEAM2{slot}.DAT")
+            if t2 is not None:
+                raw = Path(t2).read_bytes()
+                if len(raw) % TEAM_REC_SIZE == 0:
+                    self.db_team2_path = Path(t2); self.db_team2_data = bytearray(raw)
+        except Exception:
+            pass
+    
+        # PLAYER1/PLAYER2
+        try:
+            p1 = find_one(f"PLAYER1{slot}.DAT")
+            if p1 is not None:
+                raw = Path(p1).read_bytes()
+                if len(raw) % REC_SIZE == 0:
+                    self.db_player1_path = Path(p1); self.db_player1_data = bytearray(raw)
+        except Exception:
+            pass
+        try:
+            p2 = find_one(f"PLAYER2{slot}.DAT")
+            if p2 is not None:
+                raw = Path(p2).read_bytes()
+                if len(raw) % REC_SIZE == 0:
+                    self.db_player2_path = Path(p2); self.db_player2_data = bytearray(raw)
+        except Exception:
+            pass
+    
+        # MANAGERS
+        try:
+            mng = find_one(f"MANAGER{slot}.DAT") or find_one("MANAGER.DAT")
+            if mng is not None:
+                self._load_managers_file_from_path(Path(mng))
+        except Exception:
+            pass
+    
+        have_any = any([self.db_team1_data, self.db_team2_data, self.db_player1_data, self.db_player2_data])
+        if have_any:
+            self.db_mode = True
+            self.db_source = f"slot:{slot}"
+            self._update_db_indicator()
+            try:
+                teams = self._db_master_team_list()
+                self.team_combo["values"] = teams
+            except Exception:
+                pass
+            club = self.team_var.get() if hasattr(self, 'team_var') else ""
+            if not club:
+                try:
+                    self.team_var.set(self._db_master_team_list()[0])
+                except Exception:
+                    pass
+                club = self.team_var.get()
+            self.current_club = club
+            self._db_switch_active_for_team(club)
+            try:
+                self.on_select_team()
+            except Exception:
+                pass
+            self._log_status(f"DB mode: save slot {slot} loaded")
+        else:
+            self._log_status(f"Save slot {slot}: no companion files found")
+
+    def _open_icons_chr_safe(self):
+        try:
+            self.open_icons_chr()
+        except Exception:
+            try:
+                self._log_status("Open ICONS.CHR: not available")
+            except Exception:
+                pass
+
+    def _load_slot_database(self, slot: str):
+        """Load TEAM/PLAYER/MANAGER buffers for a save slot (S/T/U/V) from the current folder."""
+        slot = (slot or "").upper().strip()
+        if slot not in {"S","T","U","V"}:
+            return
+        base = Path.cwd()
+        # Load into DB buffers for this slot
+        self.db_team1_path = self.db_team2_path = None
+        self.db_team1_data = self.db_team2_data = None
+        self.db_player1_path = self.db_player2_path = None
+        self.db_player1_data = self.db_player2_data = None
+        self._log_status(f"Loading save slot {slot}…")
+    
+        def load_team(path: Path) -> Optional[bytearray]:
+            raw = path.read_bytes()
+            return bytearray(raw) if (len(raw) % TEAM_REC_SIZE == 0) else None
+    
+        def load_player(path: Path) -> Optional[bytearray]:
+            raw = path.read_bytes()
+            return bytearray(raw) if (len(raw) % REC_SIZE == 0) else None
+    
+        try:
+            p = self._find_existing_case_insensitive(base, [f"TEAM1{slot}.DAT"])
+            if p: self.db_team1_path = Path(p); self.db_team1_data = load_team(Path(p))
+        except Exception: pass
+        try:
+            p = self._find_existing_case_insensitive(base, [f"TEAM2{slot}.DAT"])
+            if p: self.db_team2_path = Path(p); self.db_team2_data = load_team(Path(p))
+        except Exception: pass
+        try:
+            p = self._find_existing_case_insensitive(base, [f"PLAYER1{slot}.DAT"])
+            if p: self.db_player1_path = Path(p); self.db_player1_data = load_player(Path(p))
+        except Exception: pass
+        try:
+            p = self._find_existing_case_insensitive(base, [f"PLAYER2{slot}.DAT"])
+            if p: self.db_player2_path = Path(p); self.db_player2_data = load_player(Path(p))
+        except Exception: pass
+    
+        # Manager{slot}.dat, else fallback to base Manager.dat
+        try:
+            mp = self._find_existing_case_insensitive(base, [f"MANAGER{slot}.DAT"])
+            if mp is None: mp = self._find_existing_case_insensitive(base, ["MANAGER.DAT"])
+            if mp is not None: self._load_managers_file_from_path(Path(mp))
+        except Exception:
+            pass
+    
+        have_any = any([self.db_team1_data, self.db_team2_data, self.db_player1_data, self.db_player2_data])
+        if not have_any:
+            self.db_mode = False; self.db_source = "none"
+            self._log_status(f"Save slot {slot}: required files not found")
+            return
+    
+        self.db_mode = True
+        self.db_source = f"slot:{slot}"
+        try: self.team_combo["values"] = self._db_master_team_list()
+        except Exception: pass
+        if not self.team_var.get():
+            try: self.team_var.set(self._db_master_team_list()[0])
+            except Exception: pass
+        self.current_club = self.team_var.get()
+        self._db_switch_active_for_team(self.current_club)
+        try: self.on_select_team()
+        except Exception: pass
+        self._log_status(f"DB mode: save slot {slot} loaded")
+
+    def _save_current_database(self):
+        """Commit TEAM/PLAYER/MANAGER (and ICONS if loaded) for the active DB (base or slot)."""
+        src = getattr(self, "db_source", "none")
+        if src == "none":
+            try:
+                messagebox.showinfo("Save", "You are in manual file mode. Use the Advanced open/save workflow (or load a slot).")
+            except Exception:
+                pass
+            return
+        base = Path.cwd()
+        slot = src.split(":",1)[1].upper() if src.startswith("slot:") else None
+        def target(stem: str) -> Path:
+            return (base / f"{stem}{slot}.DAT") if slot in {"S","T","U","V"} else (base / f"{stem}.DAT")
+        try:
+            if self.db_team1_data is not None: target("TEAM1").write_bytes(bytes(self.db_team1_data))
+            if self.db_team2_data is not None: target("TEAM2").write_bytes(bytes(self.db_team2_data))
+            if self.db_player1_data is not None: target("PLAYER1").write_bytes(bytes(self.db_player1_data))
+            if self.db_player2_data is not None: target("PLAYER2").write_bytes(bytes(self.db_player2_data))
+            if getattr(self, "managers_data", None) is not None: target("MANAGER").write_bytes(bytes(self.managers_data))
+            if getattr(self, "icons_bytes", None) is not None and getattr(self, "icons_path", None) is not None:
+                Path(self.icons_path).write_bytes(bytes(self.icons_bytes))
+            self._log_status("Saved: " + ("base game" if slot is None else f"save slot {slot}"))
+        except Exception as e:
+            self._log_status(f"Save failed: {e}")
+
+    def _autoload_startup_files(self):
+        """Attempt to auto-load common TacManag DATA files from the working directory on startup (DB mode)."""
+        base = Path.cwd()
+        self.db_mode = True
+        self.db_source = "base"
+        self._update_db_indicator()
+        loaded_any = False
+        self._log_status(f"Startup autoload: scanning {base}")
+
+        # TEAM1/TEAM2 into DB buffers
+        try:
+            p1 = self._find_existing_case_insensitive(base, ["TEAM1.DAT", "TEAMS1.DAT"])
+            if p1 is not None:
+                raw = Path(p1).read_bytes()
+                if len(raw) % TEAM_REC_SIZE == 0:
+                    self.db_team1_path = Path(p1)
+                    self.db_team1_data = bytearray(raw)
+                    loaded_any = True
+                    self._log_status(f"Auto-loaded {Path(p1).name} (TEAM1).")
+        except Exception as e:
+            self._log_status(f"TEAM1 autoload failed: {e}")
+
+        try:
+            p2 = self._find_existing_case_insensitive(base, ["TEAM2.DAT", "TEAMS2.DAT"])
+            if p2 is not None:
+                raw = Path(p2).read_bytes()
+                if len(raw) % TEAM_REC_SIZE == 0:
+                    self.db_team2_path = Path(p2)
+                    self.db_team2_data = bytearray(raw)
+                    loaded_any = True
+                    self._log_status(f"Auto-loaded {Path(p2).name} (TEAM2).")
+        except Exception as e:
+            self._log_status(f"TEAM2 autoload failed: {e}")
+
+        # PLAYER1/PLAYER2 into DB buffers
+        try:
+            p = self._find_existing_case_insensitive(base, ["PLAYER1.DAT", "PLAYER1S.DAT"])
+            if p is not None:
+                raw = Path(p).read_bytes()
+                if len(raw) % REC_SIZE == 0:
+                    self.db_player1_path = Path(p)
+                    self.db_player1_data = bytearray(raw)
+                    loaded_any = True
+                    self._log_status(f"Auto-loaded {Path(p).name} (PLAYER1).")
+        except Exception as e:
+            self._log_status(f"PLAYER1 autoload failed: {e}")
+
+        try:
+            p = self._find_existing_case_insensitive(base, ["PLAYER2.DAT"])
+            if p is not None:
+                raw = Path(p).read_bytes()
+                if len(raw) % REC_SIZE == 0:
+                    self.db_player2_path = Path(p)
+                    self.db_player2_data = bytearray(raw)
+                    loaded_any = True
+                    self._log_status(f"Auto-loaded {Path(p).name} (PLAYER2).")
+        except Exception as e:
+            self._log_status(f"PLAYER2 autoload failed: {e}")
+
+        # Managers (populate UI)
+        try:
+            if getattr(self, "managers_data", None) is None:
+                p = self._find_existing_case_insensitive(base, ["MANAGERS.DAT", "MANAGERL.DAT", "MANAGER.DAT"])
+                if p is not None:
+                    self._load_managers_file_from_path(Path(p))
+                    loaded_any = True
+                    self._log_status(f"Auto-loaded {Path(p).name} (managers).")
+        except Exception as e:
+            self._log_status(f"Managers autoload failed: {e}")
+
+        # ICONS.CHR
+        try:
+            if getattr(self, "icons_bytes_original", None) is None:
+                ip = self._find_existing_case_insensitive(base, ["ICONS.CHR"])
+                if ip is None:
+                    ip = self._find_icons_chr(base)
+                if ip:
+                    self._load_icons_chr(ip)
+                    loaded_any = True
+                    self._log_status(f"Auto-loaded {Path(ip).name} (ICONS).")
+        except Exception as e:
+            self._log_status(f"ICONS autoload failed: {e}")
+
+        # Master palette
+        try:
+            self._autoload_master_palette_for_crests()
+        except Exception:
+            pass
+        try:
+            self.crest_palette_on.set(True)
+        except Exception:
+            pass
+
+        if not loaded_any:
+            self.db_mode = False
+            self._log_status("Startup autoload: no files found")
+            return
+
+        # Unified dropdown (ICONS order, using exact clubs.dat names)
+        try:
+            teams = self._build_unified_team_list_from_all_clubs()
+            if teams:
+                self.team_combo['values'] = teams
+                self.team_var.set(teams[0])
+                self.current_club = teams[0]
+        except Exception:
+            pass
+
+        # Route active buffers and refresh UI
+        try:
+            self._db_switch_active_for_team(self.current_club or '')
+            self.on_select_team()
+        except Exception:
+            pass
+
+    def _ensure_team_assets_loaded(self):
+        """Auto-load TEAM1.DAT + TEAM2.DAT + ICONS.CHR + MasterPalette.json when Team tab is selected."""
+        try:
+            base = Path.cwd()
+            # If a TEAM is already loaded, prefer its folder
+            try:
+                if getattr(self, "team_path", None):
+                    base = Path(self.team_path).resolve().parent
+            except Exception:
+                pass
+    
+            # Load TEAM1 as the active TEAM file (silent, no dialogs)
+            if getattr(self, "team_path", None) is None or getattr(self, "team_data", None) is None:
+                p1 = base / "TEAM1.DAT"
+                if not p1.exists():
+                    p1 = base / "team1.dat"
+                if p1.exists():
+                    try:
+                        self._load_team_file_from_path(p1)
+                        self._log_status(f"Loaded {Path(p1).name} ({self.team_league_name}).")
+                        self._after_team_loaded()
+                    except Exception:
+                        pass
+    
+            # Load TEAM2 into memory (do not switch active TEAM view)
+            try:
+                p2 = base / "TEAM2.DAT"
+                if not p2.exists():
+                    p2 = base / "team2.dat"
+                if p2.exists() and getattr(self, "team2_data", None) is None:
+                    raw = Path(p2).read_bytes()
+                    if len(raw) % TEAM_REC_SIZE == 0:
+                        self.team2_path = Path(p2)
+                        self.team2_data = bytearray(raw)
+            except Exception:
+                pass
+    
+            # Ensure ICONS + palette are available even before Edit Crest
+            try:
+                if getattr(self, "icons_bytes_original", None) is None:
+                    ip = self._find_icons_chr(base)
+                    if ip:
+                        self._load_icons_chr(ip)
+            except Exception:
+                pass
+            try:
+                self._autoload_master_palette_for_crests()
+            except Exception:
+                pass
+            try:
+                self.crest_palette_on.set(True)
+            except Exception:
+                pass
+            try:
+                self._update_team_crest_previews()
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    def _on_notebook_tab_changed(self, event=None):
+        try:
+            nb = getattr(self, "tabs", None)
+            if nb is None:
+                return
+            tab_id = nb.select()
+            tab_text = nb.tab(tab_id, "text")
+            if tab_text and tab_text.strip().lower() == "team":
+                self._ensure_team_assets_loaded()
+        except Exception:
+            pass
+
+    def _step_team_selection(self, delta: int):
+        """Step team selection in Team tab by delta (+1 next, -1 prev)."""
+        try:
+            values = list(self.team_combo["values"])
+            if not values:
+                return
+            cur = self.team_var.get()
+            try:
+                idx = values.index(cur)
+            except ValueError:
+                idx = 0
+            idx = (idx + delta) % len(values)
+            self.team_var.set(values[idx])
+            try:
+                self.on_select_team()
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    def _build_ui(self):
+        menubar = tk.Menu(self.root)
+        fm = tk.Menu(menubar, tearoff=0)
+        fm.add_command(label="Load Base Game (DATA folder)", command=self._reload_db_mode_from_cwd)
+        fm.add_separator()
+        fm.add_command(label="Load Slot 1 (S files)", command=lambda: self._load_slot_database("S"))
+        fm.add_command(label="Load Slot 2 (T files)", command=lambda: self._load_slot_database("T"))
+        fm.add_command(label="Load Slot 3 (U files)", command=lambda: self._load_slot_database("U"))
+        fm.add_command(label="Load Slot 4 (V files)", command=lambda: self._load_slot_database("V"))
+        fm.add_separator()
+        fm.add_command(label="Save (commit current database)", command=self._save_current_database)
+        fm.add_separator()
+        tn = tk.Menu(fm, tearoff=0)
+        tn.add_command(label="Export TeamName config template…", command=self._export_teamname_config_template)
+        tn.add_command(label="Reload TeamName config", command=self._reload_teamname_config)
+        tn.add_command(label="Show TeamName config status", command=self._show_teamname_config_status)
+        fm.add_cascade(label="Team Names", menu=tn)
+        fm.add_separator()
+        adv = tk.Menu(fm, tearoff=0)
+        adv.add_command(label="Open Custom PLAYER…", command=self.open_player_file)
+        adv.add_command(label="Open Custom TEAM…", command=self.open_team_file)
+        adv.add_command(label="Open Custom MANAGER…", command=self.open_managers_file)
+        adv.add_command(label="Open Custom ICONS.CHR…", command=self._open_icons_chr_safe)
+        fm.add_cascade(label="Advanced", menu=adv)
+        menubar.add_cascade(label="File", menu=fm)
+        self.file_menu = fm
+
+        # Help menu
+        hm = tk.Menu(menubar, tearoff=0)
+        hm.add_command(label="About", command=self.show_about_dialog)
+        hm.add_command(label="Crest Import Workflow", command=self.show_crest_workflow)
+        hm.add_command(label="Open Readme", command=self.open_readme)
+        menubar.add_cascade(label="Help", menu=hm)
+
+        self.root.config(menu=menubar)
+
+        self.status_var = tk.StringVar(value="")
+        self._log_status("Ready.") if hasattr(self, "_log_status") else None
+
+        # Status bar (always visible)
+        try:
+            self._status_frame = ttk.Frame(self.root)
+            self._status_frame.pack(side='bottom', fill='x')
+            self._status_bar = ttk.Label(self._status_frame, textvariable=self.status_var, anchor='w')
+            self._status_bar.pack(side='left', fill='x', expand=True)
+        except Exception as e:
+            try: print('Status bar init failed:', e)
+            except Exception: pass
+
+
+        # --- Main right-hand scrollbar (whole editor body) ---
+        # Keep the status/action bar fixed at the bottom, and make the main UI scrollable.
+        self._body = ttk.Frame(self.root)
+        # Pack before the status bar so it takes remaining space.
+        self._body.pack(side='top', fill=tk.BOTH, expand=True)
+
+        self._body_canvas = tk.Canvas(self._body, highlightthickness=0)
+        self._body_vscroll = ttk.Scrollbar(self._body, orient='vertical', command=self._body_canvas.yview)
+        self._body_canvas.configure(yscrollcommand=self._body_vscroll.set)
+
+        self._body_vscroll.pack(side='right', fill='y')
+        self._body_canvas.pack(side='left', fill=tk.BOTH, expand=True)
+
+        self._body_inner = ttk.Frame(self._body_canvas)
+        self._body_window_id = self._body_canvas.create_window((0, 0), window=self._body_inner, anchor='nw')
+
+        def _on_inner_configure(_event=None):
+            try:
+                self._body_canvas.configure(scrollregion=self._body_canvas.bbox('all'))
+            except Exception:
+                pass
+
+        def _on_canvas_configure(_event=None):
+            # Keep inner frame width synced to canvas width so layouts behave normally.
+            try:
+                self._body_canvas.itemconfigure(self._body_window_id, width=self._body_canvas.winfo_width())
+            except Exception:
+                pass
+
+        self._body_inner.bind('<Configure>', _on_inner_configure)
+        self._body_canvas.bind('<Configure>', _on_canvas_configure)
+
+        def _on_mousewheel(event):
+            # Windows / Mac
+            try:
+                if event.delta:
+                    self._body_canvas.yview_scroll(int(-1 * (event.delta / 120)), 'units')
+            except Exception:
+                pass
+
+        def _on_mousewheel_linux(event):
+            # Linux (Button-4/5)
+            try:
+                if event.num == 4:
+                    self._body_canvas.yview_scroll(-3, 'units')
+                elif event.num == 5:
+                    self._body_canvas.yview_scroll(3, 'units')
+            except Exception:
+                pass
+
+        # Bind globally so scrolling works wherever the mouse is.
+        self.root.bind_all('<MouseWheel>', _on_mousewheel, add='+')
+        self.root.bind_all('<Button-4>', _on_mousewheel_linux, add='+')
+        self.root.bind_all('<Button-5>', _on_mousewheel_linux, add='+')
+
+        outer = ttk.Panedwindow(self._body_inner, orient=tk.HORIZONTAL)
+        outer.pack(fill=tk.BOTH, expand=True)
+
+        left = ttk.Frame(outer, padding=8)
+        outer.add(left, weight=1)
+
+        team_frame = ttk.LabelFrame(left, text="Team (playable only)", padding=8)
+        team_frame.pack(fill=tk.X)
+
+        self.team_var = tk.StringVar()
+        # Team selector with Prev/Next navigation
+        nav = ttk.Frame(team_frame)
+        nav.pack(fill=tk.X, expand=False)
+        ttk.Button(nav, text="Prev", width=6, command=lambda: self._step_team_selection(-1)).pack(side=tk.LEFT)
+        self.team_combo = ttk.Combobox(nav, state="readonly", textvariable=self.team_var, values=[])
+        self.team_combo.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=6)
+        ttk.Button(nav, text="Next", width=6, command=lambda: self._step_team_selection(1)).pack(side=tk.LEFT)
+        self.team_combo.bind("<<ComboboxSelected>>", lambda e: self.on_select_team())
+
+
+        list_frame = ttk.LabelFrame(left, text="Players (20-man squad)", padding=8)
+        list_frame.pack(fill=tk.BOTH, expand=True, pady=(8, 0))
+
+        self.player_list = tk.Listbox(list_frame, height=24)
+        self.player_list.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.player_list.bind("<<ListboxSelect>>", lambda e: self.on_select_player())
+
+        sb = ttk.Scrollbar(list_frame, orient=tk.VERTICAL, command=self.player_list.yview)
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+        self.player_list.config(yscrollcommand=sb.set)
+
+        right = ttk.Frame(outer, padding=8)
+        outer.add(right, weight=3)
+
+        self.tabs = ttk.Notebook(right)
+        self.tabs.pack(fill=tk.BOTH, expand=True)
+
+        self.tabs.bind("<<NotebookTabChanged>>", self._on_notebook_tab_changed)
+
+
+        # Player tab now combines Basic + Attributes side-by-side (closer to in-game UI)
+        self.tab_player = ttk.Frame(self.tabs, padding=10)
+        player_cols = ttk.Frame(self.tab_player)
+        player_cols.pack(fill=tk.BOTH, expand=True)
+        # Left: Basic, Right: Attributes
+        self.tab_basic = ttk.Frame(player_cols, padding=0)
+        self.tab_attr = ttk.Frame(player_cols, padding=0)
+        self.tab_basic.grid(row=0, column=0, sticky="nsew", padx=(0, 14))
+        self.tab_attr.grid(row=0, column=1, sticky="nsew")
+        player_cols.grid_rowconfigure(0, weight=1)
+        player_cols.grid_columnconfigure(0, weight=1)
+        player_cols.grid_columnconfigure(1, weight=2)
+
+        self.tabs.add(self.tab_player, text="Player")
+        self.tab_search = ttk.Frame(self.tabs, padding=10)
+        self.tabs.add(self.tab_search, text="Search")
+        self.tab_team = ttk.Frame(self.tabs, padding=8)
+        self.tabs.add(self.tab_team, text="Team")
+        self.tab_mgr = ttk.Frame(self.tabs, padding=8)
+
+        self.tabs.add(self.tab_mgr, text="Manager")
+
+        # Advanced tab (container for future sub-tabs)
+        self.tab_adv = ttk.Frame(self.tabs, padding=8)
+        self.tabs.add(self.tab_adv, text="Advanced")
+
+        self.adv_tabs = ttk.Notebook(self.tab_adv)
+        self.adv_tabs.pack(fill=tk.BOTH, expand=True)
+
+        self.tab_maps = ttk.Frame(self.adv_tabs, padding=8)
+        self.adv_tabs.add(self.tab_maps, text="Maps")
+
+        self._build_basic_tab()
+        self._build_attr_tab()
+        self._build_search_tab()
+        self._build_team_tab()
+        self._build_mgr_tab()
+        self._build_maps_tab()
+
+    def _row(self, parent, r, label, widget):
+        ttk.Label(parent, text=label).grid(row=r, column=0, sticky="w", padx=(0, 8), pady=2)
+        widget.grid(row=r, column=1, sticky="ew", pady=2)
+        parent.grid_columnconfigure(1, weight=1)
+
+
+    # --- Team colour UI helpers (palette previews) -------------------------
+
+    def _apply_palette_override(self, pal):
+        """
+        If tm94_palette_override.json exists alongside this script, override specific palette indices.
+        This improves the preview swatches without affecting the underlying stored index values.
+        """
+        try:
+            p = Path(__file__).with_name("tm94_palette_override.json")
+            if not p.exists():
+                return pal
+            data = json.loads(p.read_text(encoding="utf-8"))
+            m = data.get("index_to_hex", {})
+            for k, v in m.items():
+                try:
+                    idx = int(k)
+                    if not (0 <= idx < 256):
+                        continue
+                    if isinstance(v, str) and v.startswith("#") and len(v) == 7:
+                        r = int(v[1:3], 16)
+                        g = int(v[3:5], 16)
+                        b = int(v[5:7], 16)
+                        pal[idx] = (r, g, b)
+                except Exception:
+                    continue
+            return pal
+        except Exception:
+            return pal
+
+
+
+    def _palette256(self):
+        """
+        Approximate 256-colour palette for preview swatches.
+        TM94 stores palette indices; the *exact* runtime palette is game-driven,
+        but this visual aid makes editing far clearer.
+        """
+        if getattr(self, "_pal256", None) is not None:
+            return self._pal256
+
+        ega16 = [
+            (0, 0, 0), (0, 0, 170), (0, 170, 0), (0, 170, 170),
+            (170, 0, 0), (170, 0, 170), (170, 85, 0), (170, 170, 170),
+            (85, 85, 85), (85, 85, 255), (85, 255, 85), (85, 255, 255),
+            (255, 85, 85), (255, 85, 255), (255, 255, 85), (255, 255, 255),
+        ]
+        pal = list(ega16)
+        steps = [0, 51, 102, 153, 204, 255]  # 6x6x6 cube (216)
+        for r in steps:
+            for g in steps:
+                for b in steps:
+                    pal.append((r, g, b))
+                    if len(pal) >= 232:
+                        break
+                if len(pal) >= 232:
+                    break
+            if len(pal) >= 232:
+                break
+        for i in range(24):  # grayscale (232–255)
+            v = int(i * 255 / 23)
+            pal.append((v, v, v))
+
+        pal = self._apply_palette_override(pal)
+
+        self._pal256 = pal[:256]
+        return self._pal256
+
+    def _palette_quantize_vga6(self, pal):
+        """Quantize an 8-bit (0-255) RGB palette to VGA 6-bit DAC levels, then rescale back to 0-255."""
+        out = []
+        for (r, g, b) in pal:
+            r6 = int(round(r * 63 / 255))
+            g6 = int(round(g * 63 / 255))
+            b6 = int(round(b * 63 / 255))
+            out.append((int(round(r6 * 255 / 63)), int(round(g6 * 255 / 63)), int(round(b6 * 255 / 63))))
+        return out
+
+
+    def _rgb_hex(self, rgb):
+        r, g, b = rgb
+        return f"#{r:02x}{g:02x}{b:02x}"
+
+    def _parse_u8(self, s, default=0):
+        try:
+            v = int(str(s).strip(), 0)
+        except Exception:
+            v = default
+        return max(0, min(255, v))
+
+    def _make_colour_editor(self, parent, var: tk.StringVar):
+        """
+        Returns a frame containing:
+        - Spinbox (0..255) bound to `var`
+        - Swatch preview (Canvas)
+        """
+        pal = self._palette256()
+        frame = ttk.Frame(parent)
+
+        sb = ttk.Spinbox(frame, values=(0, 8, 16, 24, 32, 40, 48, 56, 64, 72), width=6, textvariable=var, state='readonly', wrap=True)
+        sb.pack(side=tk.LEFT)
+
+        sw = tk.Canvas(frame, width=36, height=18, highlightthickness=1, highlightbackground="#333")
+        sw.pack(side=tk.LEFT, padx=(8, 0))
+
+        name_lbl = ttk.Label(frame, text="")
+        name_lbl.pack(side=tk.LEFT, padx=(8, 0))
+
+        def refresh(*_):
+            idx = self._parse_u8(var.get(), 0)
+            # keep var canonical
+            if var.get().strip() != str(idx):
+                var.set(str(idx))
+            sw.delete("all")
+            fill_hex = tm94_colour_rgb_hex(idx)
+            # If we have a known preview, use it; otherwise fall back to loaded palette.
+            if (idx & 0xFF) not in TM94_HEADER_RGB:
+                fill_hex = self._rgb_hex(pal[idx])
+            sw.create_rectangle(0, 0, 36, 18, fill=fill_hex, outline="")
+            name_lbl.config(text=tm94_colour_name(idx))
+
+        var.trace_add("write", refresh)
+        refresh()
+        return frame
+
+    def _open_team_colour_picker(self):
+        """Palette grid + examples sourced from the currently loaded TEAM*.DAT."""
+        pal = self._palette256()
+
+        win = tk.Toplevel(self.root)
+        win.title("Team header colours (palette indices)")
+        win.geometry("720x520")
+
+        ttk.Label(
+            win,
+            text="Click a swatch to set Colour 1 (0x09C). Shift+Click sets Colour 2 (0x09D).",
+            wraplength=680
+        ).pack(anchor="w", padx=10, pady=(10, 6))
+
+        top = ttk.Frame(win)
+        top.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 10))
+
+        # Palette grid (left)
+        grid = ttk.Frame(top)
+        grid.pack(side=tk.LEFT, fill=tk.BOTH, expand=False)
+
+        def set_colour(idx, secondary=False):
+            if secondary:
+                self.t_col2.set(str(idx))
+            else:
+                self.t_col1.set(str(idx))
+
+        for idx in range(256):
+            r = idx // 16
+            c = idx % 16
+            cv = tk.Canvas(grid, width=20, height=20, highlightthickness=1, highlightbackground="#444")
+            cv.grid(row=r, column=c, padx=1, pady=1)
+            cv.create_rectangle(0, 0, 20, 20, fill=self._rgb_hex(pal[idx]), outline="")
+            # keep label tiny (optional)
+            # cv.create_text(10, 10, text=str(idx), font=("TkDefaultFont", 6))
+
+            def on_click(e, i=idx):
+                set_colour(i, secondary=bool(e.state & 0x0001))  # Shift
+            cv.bind("<Button-1>", on_click)
+
+        # Examples (right)
+        right = ttk.Frame(top)
+        right.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(14, 0))
+
+        ttk.Label(right, text="Examples from loaded TEAM file").pack(anchor="w")
+
+        cols = ("idx", "col1", "col2")
+        tv = ttk.Treeview(right, columns=cols, show="headings", height=18)
+        tv.heading("idx", text="Team idx")
+        tv.heading("col1", text="Colour 1 (idx)")
+        tv.heading("col2", text="Colour 2 (idx)")
+        tv.column("idx", width=70, anchor="center")
+        tv.column("col1", width=90, anchor="center")
+        tv.column("col2", width=90, anchor="center")
+        tv.pack(fill=tk.BOTH, expand=True, pady=(6, 0))
+
+        # Populate from currently loaded TEAM*.DAT (if any)
+        if self.team_data is not None:
+            try:
+                total = len(self.team_data) // TEAM_REC_SIZE
+                for i in range(total):
+                    sl = self._team_slice(i)
+                    rec = self.team_data[sl]
+                    c1 = rec[TEAM_COL1_OFF]
+                    c2 = rec[TEAM_COL2_OFF]
+                    tv.insert("", "end", values=(i, f"0x{c1:02X} {tm94_colour_name(c1)}", f"0x{c2:02X} {tm94_colour_name(c2)}"))
+            except Exception:
+                pass
+
+        btns = ttk.Frame(right)
+        btns.pack(fill=tk.X, pady=(8, 0))
+
+        def apply_from_selected():
+            sel = tv.selection()
+            if not sel:
+                return
+            vals = tv.item(sel[0], "values")
+            if len(vals) >= 3:
+                self.t_col1.set(str(vals[1]))
+                self.t_col2.set(str(vals[2]))
+
+        ttk.Button(btns, text="Copy selected colours → current team", command=apply_from_selected).pack(side=tk.LEFT)
+
+        ttk.Label(
+            win,
+            text="Note: swatches are an approximate palette preview (indices are still the real values).",
+            wraplength=680
+        ).pack(anchor="w", padx=10, pady=(0, 10))
+
+    # ----------------------------------------------------------------------
+    # ---- Tabs ----
+    def _build_basic_tab(self):
+        f = self.tab_basic
+        self.v_first = tk.StringVar()
+        self.v_surname = tk.StringVar()
+        self.v_wages = tk.StringVar()
+        self.v_value = tk.StringVar()
+        self.v_pos = tk.StringVar()
+        self.v_status = tk.StringVar()
+        self.v_age = tk.StringVar()
+        self.v_caps = tk.StringVar()
+
+        r = 0
+        self._row(f, r, "First name", ttk.Entry(f, textvariable=self.v_first)); r += 1
+        self._row(f, r, "Surname", ttk.Entry(f, textvariable=self.v_surname)); r += 1
+        self._row(f, r, "Wages (u16)", ttk.Entry(f, textvariable=self.v_wages)); r += 1
+        self._row(f, r, "Value (u16)", ttk.Entry(f, textvariable=self.v_value)); r += 1
+        self._row(f, r, "Position (0x1C)", ttk.Combobox(f, textvariable=self.v_pos, state="readonly",
+                                                        values=list(POS_LABELS.values()))); r += 1
+        self._row(f, r, "Role/Status (0x1D)", ttk.Combobox(f, textvariable=self.v_status, state="readonly",
+                                                           values=list(STATUS_LABELS.values()))); r += 1
+        self._row(f, r, "Age", ttk.Entry(f, textvariable=self.v_age)); r += 1
+        self._row(f, r, "International caps", ttk.Entry(f, textvariable=self.v_caps)); r += 1
+
+        ttk.Separator(f, orient=tk.HORIZONTAL).grid(row=r, column=0, columnspan=2, sticky="ew", pady=(12, 8)); r += 1
+
+        seasonf = ttk.LabelFrame(f, text="Season", padding=8)
+        seasonf.grid(row=r, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        self._build_season_tab(parent=seasonf)
+        r += 1
+
+        discf = ttk.LabelFrame(f, text="Discipline", padding=8)
+        discf.grid(row=r, column=0, columnspan=2, sticky="ew")
+        self._build_disc_tab(parent=discf)
+        r += 1
+
+        ttk.Separator(f, orient=tk.HORIZONTAL).grid(row=r, column=0, columnspan=2, sticky="ew", pady=(12, 8)); r += 1
+
+        # Quick tools (moved under Discipline, left side)
+        qtf = ttk.Frame(f)
+        qtf.grid(row=r, column=0, columnspan=2, sticky="w")
+
+        self.apply_btn = ttk.Button(qtf, text="Apply changes", command=self.apply_changes, state="disabled")
+        self.apply_btn.pack(side=tk.LEFT, padx=(0, 6))
+        self.revert_btn = ttk.Button(qtf, text="Revert", command=self.reload_current_player, state="disabled")
+        self.revert_btn.pack(side=tk.LEFT, padx=(0, 12))
+
+        ttk.Separator(qtf, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=10)
+
+        self.god_btn = ttk.Button(qtf, text="GOD Player", command=self.god_player, state="disabled")
+        self.god_btn.pack(side=tk.LEFT, padx=(0, 6))
+        self.god_team_btn = ttk.Button(qtf, text="GOD Team", command=self.god_team, state="disabled")
+        self.god_team_btn.pack(side=tk.LEFT)
+
+        # Backwards-compat aliases (some handlers toggle *_attr names)
+        self.god_btn_attr = self.god_btn
+        self.god_team_btn_attr = self.god_team_btn
+        r += 1
+
+    def _build_attr_tab(self):
+
+        f = self.tab_attr
+        self.stats = {k: tk.StringVar() for k in [
+            "Passing", "Shooting", "Control", "Fitness", "Stamina", "Heading", "Vision", "Tackling",
+            "Reliability", "Influence", "Attitude", "Experience", "Speed", "Marking"
+        ]}
+        self.v_fresh = tk.StringVar()
+        # Compact aligned grid: labels left-aligned, stat boxes right-aligned, consistent columns.
+        # Use a single grid frame so all rows share the same column geometry (vertical alignment).
+        attrgrid = ttk.Frame(f)
+        attrgrid.grid(row=0, column=0, columnspan=2, sticky="w")
+        # Column geometry tuned for short stat labels + small numeric boxes.
+        attrgrid.grid_columnconfigure(0, minsize=170)
+        attrgrid.grid_columnconfigure(1, minsize=60)
+        attrgrid.grid_columnconfigure(2, minsize=120)
+        attrgrid.grid_columnconfigure(3, minsize=60)
+        # Arrange attributes to mirror in-game UI (left/right columns).
+        # Left column: Speed, Control, Tackling, Passing, Heading, Shooting, Marking, Vision
+        # Right column: Experience, Stamina, Fitness, Freshness, Influence, Attitude, Reliability, Total Score
+        layout_rows = [
+            ("Speed", self.stats["Speed"], "Experience", self.stats["Experience"], 6, 6, "normal", "normal"),
+            ("Control", self.stats["Control"], "Stamina", self.stats["Stamina"], 6, 6, "normal", "normal"),
+            ("Tackling", self.stats["Tackling"], "Fitness", self.stats["Fitness"], 6, 6, "normal", "normal"),
+            ("Passing", self.stats["Passing"], "Freshness (0x2A, in-game)", self.v_fresh, 6, 8, "normal", "normal"),
+            ("Heading", self.stats["Heading"], "Influence", self.stats["Influence"], 6, 6, "normal", "normal"),
+            ("Shooting", self.stats["Shooting"], "Attitude", self.stats["Attitude"], 6, 6, "normal", "normal"),
+            ("Marking", self.stats["Marking"], "Reliability", self.stats["Reliability"], 6, 6, "normal", "normal"),
+            ("Vision", self.stats["Vision"], "Total score (attrs + morale 10 - negatives)", self.v_total, 6, 8, "normal", "readonly"),
+        ]
+        def add_stat_row(row_idx, left_label, left_var,
+                         right_label=None, right_var=None,
+                         left_state="normal", right_state="normal", left_width=6, right_width=6):
+            # Row in attrgrid: L label, L entry, R label, R entry
+            ttk.Label(attrgrid, text=left_label).grid(row=row_idx, column=0, sticky="w", pady=2)
+            if left_var is not None:
+                ttk.Entry(attrgrid, textvariable=left_var, width=left_width, justify="right", state=left_state).grid(
+                    row=row_idx, column=1, sticky="e", padx=(8, 18), pady=2
+                )
+            else:
+                ttk.Label(attrgrid, text="").grid(row=row_idx, column=1, sticky="e", padx=(8, 18), pady=2)
+
+            if right_label and right_var is not None:
+                ttk.Label(attrgrid, text=right_label).grid(row=row_idx, column=2, sticky="w", pady=2)
+                ttk.Entry(attrgrid, textvariable=right_var, width=right_width, justify="right", state=right_state).grid(
+                    row=row_idx, column=3, sticky="e", padx=(8, 0), pady=2
+                )
+            else:
+                ttk.Label(attrgrid, text="").grid(row=row_idx, column=2, sticky="w", pady=2)
+                ttk.Label(attrgrid, text="").grid(row=row_idx, column=3, sticky="e", padx=(8, 0), pady=2)
+        r = 0
+        for l_lbl, l_var, r_lbl, r_var, l_w, r_w, l_state, r_state in layout_rows:
+            add_stat_row(r, l_lbl, l_var, r_lbl, r_var, left_state=l_state, right_state=r_state, left_width=l_w, right_width=r_w)
+            r += 1
+
+        # Outer widgets live in the Attributes tab grid *after* the attrgrid block.
+        outer_r = 1
+
+        # --- Negatives (moved from its own tab; small panel under Attributes) ---
+        negf = ttk.LabelFrame(f, text="Negatives", padding=8)
+        negf.grid(row=outer_r, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+        negf.columnconfigure(1, weight=1)
+        nr = 0
+        ttk.Label(negf, text="Negative modifiers (editor-safe)").grid(row=nr, column=0, columnspan=2, sticky="w", pady=(0, 6)); nr += 1
+        ttk.Label(negf, text="Prone to Injury (0x31 lo)").grid(row=nr, column=0, sticky="w", padx=(0, 8), pady=2)
+        ttk.Entry(negf, textvariable=self.v_injury, width=8).grid(row=nr, column=1, sticky="w", pady=2); nr += 1
+        ttk.Label(negf, text="Prone to Bad Behaviour (0x31 hi)").grid(row=nr, column=0, sticky="w", padx=(0, 8), pady=2)
+        ttk.Entry(negf, textvariable=self.v_badbeh, width=8).grid(row=nr, column=1, sticky="w", pady=2); nr += 1
+        ttk.Label(negf, text="Prone to Wild Tackling (0x34)").grid(row=nr, column=0, sticky="w", padx=(0, 8), pady=2)
+        ttk.Entry(negf, textvariable=self.v_wild, width=8).grid(row=nr, column=1, sticky="w", pady=2); nr += 1
+        ttk.Label(negf, text="Heavily Marked: not mapped (likely unused)").grid(row=nr, column=0, columnspan=2, sticky="w", pady=(6, 0)); nr += 1
+
+        outer_r += 1
+
+        # --- Meta / Internals (moved into Player tab; below Negatives) ---
+        metaf = ttk.LabelFrame(f, text="Meta / Internals", padding=8)
+        metaf.grid(row=outer_r, column=0, columnspan=2, sticky="ew", pady=(12, 0))
+        self._build_meta_tab(parent=metaf)
+        outer_r += 1
+
+        # --- GOD quick tools (Attributes tab) ---
+
+    def _build_season_tab(self, parent=None):
+        f = parent if parent is not None else getattr(self, 'tab_season', None)
+        self.v_apps = tk.StringVar()
+        self.v_goals = tk.StringVar()
+        self.v_cup = tk.StringVar()
+        self.v_mom = tk.StringVar()
+        self.v_subapps = tk.StringVar()
+        self.v_pens = tk.StringVar()
+        r = 0
+        self._row(f, r, "League apps (0x18)", ttk.Entry(f, textvariable=self.v_apps)); r += 1
+        self._row(f, r, "League goals (0x1A)", ttk.Entry(f, textvariable=self.v_goals)); r += 1
+        self._row(f, r, "Cup goals (0x1B)", ttk.Entry(f, textvariable=self.v_cup)); r += 1
+        self._row(f, r, "Penalty goals (0x2C lo)", ttk.Entry(f, textvariable=self.v_pens)); r += 1
+        self._row(f, r, "Hat tricks (0x2C hi)", ttk.Entry(f, textvariable=self.v_hat)); r += 1
+        self._row(f, r, "MoM (0x25)", ttk.Entry(f, textvariable=self.v_mom)); r += 1
+        self._row(f, r, "Sub apps (0x27)", ttk.Entry(f, textvariable=self.v_subapps)); r += 1
+
+    def _build_disc_tab(self, parent=None):
+        f = parent if parent is not None else getattr(self, 'tab_disc', None)
+        self.v_red = tk.StringVar()
+        self.v_yellow = tk.StringVar()
+        self.v_penpts = tk.StringVar()
+        self.v_susp = tk.StringVar()
+        r = 0
+        self._row(f, r, "Red cards (0x21 hi)", ttk.Entry(f, textvariable=self.v_red)); r += 1
+        self._row(f, r, "Yellow cards (0x21 lo)", ttk.Entry(f, textvariable=self.v_yellow)); r += 1
+        self._row(f, r, "Penalty points (0x36)", ttk.Entry(f, textvariable=self.v_penpts)); r += 1
+        self._row(f, r, "Weeks suspended (0x3D)", ttk.Entry(f, textvariable=self.v_susp)); r += 1
+        ttk.Label(f, text="OFF = sent off (match-only). Do not set via editor.").grid(row=r, column=0,
+                                                                                      columnspan=2, sticky="w",
+                                                                                      pady=(10, 0))
+
+    def _build_meta_tab(self, parent=None):
+        f = parent if parent is not None else getattr(self, 'tab_meta', None)
+        if f is None:
+            return
+        self.v_gid = tk.StringVar()
+        self.v_transfer = tk.StringVar()
+        self.v_neg = tk.StringVar()
+        self.v_flags = tk.StringVar()
+
+        self.v_x16 = tk.StringVar()
+        self.v_x19 = tk.StringVar()
+        self.v_x29 = tk.StringVar()
+        self.v_x3c = tk.StringVar()
+
+        r = 0
+        self._row(f, r, "Global ID (0x17)", ttk.Entry(f, textvariable=self.v_gid, state="readonly")); r += 1
+        self._row(f, r, "Transfer flag (0x2F)", ttk.Entry(f, textvariable=self.v_transfer)); r += 1
+        self._row(f, r, "Negative score modifier (0x35)", ttk.Entry(f, textvariable=self.v_neg)); r += 1
+        self._row(f, r, "Flags (0x3B) hex", ttk.Entry(f, textvariable=self.v_flags)); r += 1
+
+        ttk.Separator(f, orient=tk.HORIZONTAL).grid(row=r, column=0, columnspan=2, sticky="ew", pady=10); r += 1
+        ttk.Label(f, text="Engine internals (read-only)").grid(row=r, column=0, columnspan=2, sticky="w"); r += 1
+        self._row(f, r, "0x16", ttk.Entry(f, textvariable=self.v_x16, state="readonly")); r += 1
+        self._row(f, r, "0x19", ttk.Entry(f, textvariable=self.v_x19, state="readonly")); r += 1
+        self._row(f, r, "0x29", ttk.Entry(f, textvariable=self.v_x29, state="readonly")); r += 1
+        self._row(f, r, "0x3C", ttk.Entry(f, textvariable=self.v_x3c, state="readonly")); r += 1
+
+
+    # ---- Search tab ----
+
+    def _build_neg_tab(self):
+        f = self.tab_neg
+
+        # Stored as packed nibbles in 0x31
+        # low nibble: Prone to Injury
+        # high nibble: Prone to Bad Behaviour
+        self.v_injury = tk.StringVar()
+        self.v_badbeh = tk.StringVar()
+
+        # Stored as byte in 0x34
+        self.v_wild = tk.StringVar()
+
+        r = 0
+        ttk.Label(f, text="Negative modifiers (editor-safe)").grid(row=r, column=0, columnspan=2, sticky="w",
+                                                                   pady=(0, 8))
+        r += 1
+
+        self._row(f, r, "Prone to Injury (0x31 lo)", ttk.Entry(f, textvariable=self.v_injury)); r += 1
+        self._row(f, r, "Prone to Bad Behaviour (0x31 hi)", ttk.Entry(f, textvariable=self.v_badbeh)); r += 1
+        self._row(f, r, "Prone to Wild Tackling (0x34)", ttk.Entry(f, textvariable=self.v_wild)); r += 1
+
+        # Heavily Marked appears unused/always 0 in observed data
+        lab = ttk.Label(f, text="Heavily Marked: not mapped (likely unused)")
+        lab.grid(row=r, column=0, columnspan=2, sticky="w", pady=(10, 0))
+    def _build_search_tab(self):
+        """
+        Search across all players in the currently loaded PLAYER*.DAT (league-wide).
+        Criteria:
+          - Minimum thresholds for core attributes (0–10)
+          - Position filter (optional)
+          - "Required matches": how many of the specified thresholds must be met
+        Matching players appear in the left-hand Player List.
+        """
+        f = self.tab_search
+        f.columnconfigure(0, weight=1)
+
+        note = ttk.Label(
+            f,
+            text="Set minimum values (0–10). Players meeting >= the thresholds will be listed.\n"
+                 "Use 'Required matches' to allow partial matches. Position filter further refines results.\n"
+                 "Tip: leave a field blank to ignore it.",
+            justify="left"
+        )
+        note.grid(row=0, column=0, sticky="w", pady=(0, 8))
+
+        # Controls row
+        ctrl = ttk.Frame(f)
+        ctrl.grid(row=1, column=0, sticky="ew", pady=(0, 10))
+        ctrl.columnconfigure(11, weight=1)
+
+        ttk.Label(ctrl, text="Position:").grid(row=0, column=0, sticky="w")
+        self.search_pos = tk.StringVar(value="Any")
+        pos_vals = ["Any"] + [POS_LABELS[k] for k in sorted(POS_LABELS.keys()) if POS_LABELS[k] != "Vacant"]
+        self.search_pos_combo = ttk.Combobox(ctrl, state="readonly", width=8, textvariable=self.search_pos, values=pos_vals)
+        self.search_pos_combo.grid(row=0, column=1, sticky="w", padx=(6, 14))
+
+        ttk.Label(ctrl, text="Name:").grid(row=0, column=2, sticky="w")
+        self.search_name = tk.StringVar(value="")
+        ttk.Entry(ctrl, textvariable=self.search_name, width=18).grid(row=0, column=3, sticky="w", padx=(6, 14))
+
+        ttk.Label(ctrl, text="Required matches:").grid(row=0, column=4, sticky="w")
+        self.search_req = tk.StringVar(value="All")
+        self.search_total_min = tk.StringVar(value="")
+        self.search_req_combo = ttk.Combobox(ctrl, state="readonly", width=6, textvariable=self.search_req,
+                                             values=["All", "1", "2", "3", "4", "5", "6", "7",
+                                                     "8", "9", "10", "11", "12", "13", "14", "15", "16"])
+        self.search_req_combo.grid(row=0, column=5, sticky="w", padx=(6, 14))
+
+        self.search_btn = ttk.Button(ctrl, text="Search", command=self.run_search)
+        self.search_btn.grid(row=0, column=6, sticky="w", padx=(6, 14))
+
+        self.clear_btn = ttk.Button(ctrl, text="Clear results", command=self.clear_search_results)
+        # Initialise Search controls state
+        self._sync_search_state()
+        self.clear_btn.grid(row=0, column=7, sticky="w", padx=(0, 14))
+
+        self.search_count_var = tk.StringVar(value="")
+        ttk.Label(ctrl, textvariable=self.search_count_var).grid(row=0, column=8, sticky="w")
+
+        # Criteria grid (core stats)
+        grid = ttk.LabelFrame(f, text="Core attributes (minimums)", padding=10)
+        grid.grid(row=2, column=0, sticky="nsew")
+
+        # Two-column layout to match the Player tab:
+        # Left column:  Speed, Control, Tackling, Passing, Heading, Shooting, Marking, Vision
+        # Right column: Experience, Stamina, Fitness, Freshness, Influence, Attitude, Reliability, Total score
+        for c in range(4):
+            grid.columnconfigure(c, weight=1)
+
+        self.search_min_vars = {}
+
+        left_stats = [
+            ("Speed", "Speed"),
+            ("Control", "Control"),
+            ("Tackling", "Tackling"),
+            ("Passing", "Passing"),
+            ("Heading", "Heading"),
+            ("Shooting", "Shooting"),
+            ("Marking", "Marking"),
+            ("Vision", "Vision"),
+        ]
+        right_stats = [
+            ("Experience", "Experience"),
+            ("Stamina", "Stamina"),
+            ("Fitness", "Fitness"),
+            ("Freshness", "Freshness (0x2A, in-game)"),
+            ("Influence", "Influence"),
+            ("Attitude", "Attitude"),
+            ("Reliability", "Reliability"),
+            ("__TOTAL__", "Total score (attrs + morale 10 - negatives)"),
+        ]
+
+        for r in range(8):
+            # Left side
+            key_l, label_l = left_stats[r]
+            ttk.Label(grid, text=label_l).grid(row=r, column=0, sticky="w")
+            v_l = tk.StringVar(value="")
+            ttk.Entry(grid, textvariable=v_l, width=5).grid(row=r, column=1, sticky="w", padx=(6, 14), pady=2)
+            self.search_min_vars[key_l] = v_l
+
+            # Right side
+            key_r, label_r = right_stats[r]
+            ttk.Label(grid, text=label_r).grid(row=r, column=2, sticky="w")
+            if key_r == "__TOTAL__":
+                # Total score uses its own variable (not 0-10)
+                ttk.Entry(grid, textvariable=self.search_total_min, width=6).grid(row=r, column=3, sticky="w", padx=(6, 14), pady=2)
+            else:
+                v_r = tk.StringVar(value="")
+                ttk.Entry(grid, textvariable=v_r, width=5).grid(row=r, column=3, sticky="w", padx=(6, 14), pady=2)
+                self.search_min_vars[key_r] = v_r
+
+        # Enable search button once a PLAYER file is loaded
+        # (we call _sync_search_state from open file handlers too).
+
+    def _sync_search_state(self):
+        # Keep Search UI always visible/legible. Handlers already guard against missing data.
+        # We only toggle Clear-results availability based on whether we're currently in search mode.
+        if hasattr(self, "search_btn"):
+            try:
+                self.search_btn.config(state="normal")
+            except Exception:
+                pass
+        if hasattr(self, "clear_btn"):
+            try:
+                self.clear_btn.config(state=("normal" if getattr(self, "search_mode", False) else "disabled"))
+            except Exception:
+                pass
+
+    def _stats_from_rec(self, rec: bytes) -> dict:
+        passing, shooting = get_packed_pair(rec[0x20])
+        stamina, heading = get_packed_pair(rec[0x24])
+        vision, tackling = get_packed_pair(rec[0x26])
+        rel, infl = get_packed_pair(rec[0x28])
+        att, exp = get_packed_pair(rec[0x2B])
+        spd, mark = get_packed_pair(rec[0x2D])
+        return {
+            "Passing": passing,
+            "Shooting": shooting,
+            "Control": rec[0x22],
+            "Fitness": rec[0x23],
+            "Stamina": stamina,
+            "Heading": heading,
+            "Vision": vision,
+            "Tackling": tackling,
+            "Reliability": rel,
+            "Influence": infl,
+            "Attitude": att,
+            "Experience": exp,
+            "Speed": spd,
+            "Marking": mark,
+                    "Freshness": rec[0x2A],
+        }
+
+    def run_search(self):
+        if self.data is None or self.player_path is None:
+            messagebox.showinfo("Search", "Open PLAYER1.DAT or PLAYER2.DAT first.")
+            return
+        # Optional name query (matches first or second name; case-insensitive substring)
+        name_q = (self.search_name.get() if hasattr(self, "search_name") else "").strip().lower()
+
+        # Parse minimum thresholds (blank = ignore)
+        mins = {}
+        for k, v in self.search_min_vars.items():
+            s = (v.get() or "").strip()
+            if s == "":
+                continue
+            try:
+                mins[k] = max(0, min(10, int(s)))
+            except ValueError:
+                messagebox.showerror("Search", f"Invalid value for {k}: '{s}'. Use 0–10 or leave blank.")
+                return
+
+        # Total score minimum (blank = ignore)
+        total_min_raw = (self.search_total_min.get() if hasattr(self, 'search_total_min') else '').strip()
+        total_min = None
+        if total_min_raw != '':
+            try:
+                total_min = int(total_min_raw)
+            except ValueError:
+                messagebox.showerror('Search', f"Invalid Total score ≥: '{total_min_raw}'. Use an integer or leave blank.")
+                return
+        if (not mins) and (total_min is None) and (name_q == ""):
+            messagebox.showinfo("Search", "Enter at least one minimum attribute value, Total score ≥, or a Name query (or use Clear results).")
+            return
+
+        # Required matches setting
+        req_raw = (self.search_req.get() or "All").strip()
+        req_n = None
+        if req_raw.lower() != "all":
+            try:
+                req_n = max(1, int(req_raw))
+            except ValueError:
+                req_n = None
+
+        # Position filter
+        pos_filter = (self.search_pos.get() or "Any").strip()
+
+        # Iterate all players in this league file
+        nrecs = len(self.data) // REC_SIZE
+        results = []
+        # Build offset->club name map (squad base record index)
+        # club_to_offset gives squad byte offsets for each club in this league.
+        for club_name, squad_off in self.club_to_offset.items():
+            base_rec = squad_off // REC_SIZE
+            for slot in range(SQUAD_SIZE):
+                rec_idx = base_rec + slot
+                rec = bytes(self.data[self._rec_slice(rec_idx)])
+                total_score = self._compute_total_score(rec)
+
+                # skip vacant/blank
+                fn = get_ascii(rec, 0x0C, 6).strip()
+                sn = get_ascii(rec, 0x00, 12).strip()
+                pos = POS_LABELS.get(rec[0x1C], None)
+                st = rec[0x1D]
+
+                # Name filter (case-insensitive substring match on first/second/full name)
+                if name_q:
+                    full_nm = f"{fn} {sn}".strip().lower()
+                    if (name_q not in fn.lower()) and (name_q not in sn.lower()) and (name_q not in full_nm):
+                        continue
+
+                if (fn == "" and sn == "") or rec[0x1C] == 0x07 or st == 0x0C:
+                    continue
+                if pos_filter != "Any" and pos != pos_filter:
+                    continue
+
+                stats = self._stats_from_rec(rec)
+                matches = 0
+                criteria = len(mins) + (1 if total_min is not None else 0)
+                # Hard filter on total score if specified
+                if total_min is not None and total_score < total_min:
+                    continue
+                # Count total score as a matched criterion for the match counter display
+                if total_min is not None:
+                    matches += 1
+                for k, minv in mins.items():
+                    if int(stats.get(k, 0)) >= minv:
+                        matches += 1
+
+                needed = len(mins) if req_n is None else min(req_n, len(mins))
+                if matches >= needed:
+                    name = f"{fn} {sn}".strip()
+                    label = f"TS:{total_score}  {club_name} — {name} ({pos})  [{matches}/{len(mins)}]"
+                    results.append((club_name, slot, rec_idx, label))
+
+        # Sort results: most matches first, then club, then name
+        results.sort(key=lambda t: (-int(re.search(r"\[(\d+)/", t[3]).group(1)) if re.search(r"\[(\d+)/", t[3]) else 0,
+                                    t[0], t[3]))
+
+        self.search_results = results
+        self.search_mode = True
+        self.player_list.delete(0, tk.END)
+        for _club, _slot, _rec_idx, label in results:
+            self.player_list.insert(tk.END, label)
+        self.display_to_slot = []  # not used in search mode
+
+        self.search_count_var.set(f"{len(results)} match(es)")
+        self.clear_btn.config(state="normal")
+        self._sync_search_state()
+        self.status_var.set(f"Search results — {self.league_name}")
+
+        # Disable apply/god until a player is selected
+        self.apply_btn.config(state="disabled")
+        self.revert_btn.config(state="disabled")
+        self.god_btn.config(state="disabled")
+        if hasattr(self, 'god_btn_attr'):
+            self.god_btn_attr.config(state="disabled")
+
+    def clear_search_results(self, silent: bool = False):
+        """
+        Exit search mode and restore the normal 20-man squad view for the currently selected club.
+        """
+        if not getattr(self, "search_mode", False):
+            return
+        self.search_mode = False
+        self.search_results = []
+        self.search_count_var.set("")
+        self.clear_btn.config(state="disabled")
+        self._sync_search_state()
+
+        # Restore list for current club if possible
+        club = self.current_club or self.team_var.get()
+        if club and club in self.club_to_offset and self.data is not None:
+            self._populate_player_list(self.club_to_offset[club])
+            if not silent:
+                self.status_var.set(f"{club} — {self.league_name}")
+        else:
+            self.player_list.delete(0, tk.END)
+            if not silent:
+                self.status_var.set("Search cleared.")
+
+    def _build_team_tab(self):
+        f = self.tab_team
+        self.t_teamname = tk.StringVar()
+        self.t_manager = tk.StringVar()
+        self.t_stadium = tk.StringVar()
+        self.t_city = tk.StringVar()
+        self.t_nick = tk.StringVar()
+        self.t_rep = tk.StringVar()
+        self.t_col1 = tk.StringVar()
+        self.t_col2 = tk.StringVar()
+        self.t_budget = tk.StringVar()
+
+        r = 0
+        tn_row = ttk.Frame(f)
+        self.teamname_entry = ttk.Entry(tn_row, textvariable=self.t_teamname)
+        self.teamname_entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.teamname_apply_btn = ttk.Button(tn_row, text="Apply", command=self._apply_team_name_from_team_tab)
+        self.teamname_apply_btn.pack(side=tk.LEFT, padx=(6, 0))
+        self._row(f, r, "Team name", tn_row); r += 1
+        self._sync_teamname_widgets()
+        self._row(f, r, "Manager name (0x00, 20)", ttk.Entry(f, textvariable=self.t_manager)); r += 1
+        self._row(f, r, "Stadium (0x2A, 16)", ttk.Entry(f, textvariable=self.t_stadium)); r += 1
+        self._row(f, r, "City/Area (0x3A, 16)", ttk.Entry(f, textvariable=self.t_city)); r += 1
+        self._row(f, r, "Nickname (0x4A, 16)", ttk.Entry(f, textvariable=self.t_nick)); r += 1
+        self._row(f, r, "Club reputation (0x09B)", ttk.Entry(f, textvariable=self.t_rep)); r += 1
+        self._row(f, r, "Header colour 1 (0x09C)", self._make_colour_editor(f, self.t_col1)); r += 1
+        self._row(f, r, "Header colour 2 (0x09D)", self._make_colour_editor(f, self.t_col2)); r += 1
+
+        # Palette picker + examples
+        pick = ttk.Frame(f)
+        pick.grid(row=r, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        r += 1
+        self._row(f, r, "Transfer budget £000s (0x0DC BE)", ttk.Entry(f, textvariable=self.t_budget)); r += 1
+
+        btns = ttk.Frame(f)
+        btns.grid(row=r, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+        self.team_apply_btn = ttk.Button(btns, text="Apply TEAM changes", command=self.apply_team_changes, state="disabled")
+        self.team_apply_btn.pack(side=tk.LEFT)
+        self.team_reload_btn = ttk.Button(btns, text="Revert TEAM", command=self.reload_current_team, state="disabled")
+        self.team_reload_btn.pack(side=tk.LEFT, padx=(8, 0))
+
+        ttk.Label(
+            f,
+            text="TEAM*.DAT uses fixed 0x200 team blocks. Budget is big-endian and stored in £000s.",
+            wraplength=520
+        ).grid(row=r+1, column=0, columnspan=2, sticky="w", pady=(10, 0))
+
+        # ---- Crests (tidy user UI) ----
+        crest_box = ttk.LabelFrame(f, text="Crests", padding=8)
+        crest_box.grid(row=r+2, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+        crest_box.columnconfigure(0, weight=1)
+        crest_box.columnconfigure(1, weight=1)
+
+        leftc = ttk.Frame(crest_box)
+        leftc.grid(row=0, column=0, sticky="n")
+        ttk.Label(leftc, text="Current Team Crest").pack(anchor="w")
+        self._crest_before_canvas = tk.Canvas(leftc, width=78*4, height=64*4, bg="#222222", highlightthickness=1, highlightbackground="#555555")
+        self._crest_before_canvas.pack(pady=(6, 0))
+
+        self._crest_after_frame = ttk.Frame(crest_box)
+        self._crest_after_frame.grid(row=0, column=1, sticky="n")
+        ttk.Label(self._crest_after_frame, text="Edited Crest (Preview)").pack(anchor="w")
+        self._crest_after_canvas = tk.Canvas(self._crest_after_frame, width=78*4, height=64*4, bg="#222222", highlightthickness=1, highlightbackground="#555555")
+        self._crest_after_canvas.pack(pady=(6, 0))
+
+        crest_btns = ttk.Frame(crest_box)
+        crest_btns.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+
+        # View-mode entry point (always visible)
+        self._btn_edit_crest = ttk.Button(crest_btns, text="Edit Crest", command=self._on_edit_crest_primary_clicked)
+        self._btn_edit_crest.pack(side=tk.LEFT)
+
+        # Crest status badge (read-only)
+        self._crest_status_var = tk.StringVar(value="Disk")
+        self._lbl_crest_status = ttk.Label(crest_btns, textvariable=self._crest_status_var)
+        self._lbl_crest_status.pack(side=tk.LEFT, padx=(8, 0))
+
+        # Edit-mode tools (hidden until Edit Crest is clicked)
+        self._crest_btns_edit = ttk.Frame(crest_btns)
+        self._crest_btns_edit.pack(side=tk.LEFT, padx=(8, 0))
+
+        self._btn_export_png = ttk.Button(self._crest_btns_edit, text="Export Crest PNG…", command=self.export_team_crest_png)
+        self._btn_export_png.pack(side=tk.LEFT)
+
+        self._btn_import_png = ttk.Button(self._crest_btns_edit, text="Import Crest PNG…", command=self.import_team_crest_png)
+        self._btn_import_png.pack(side=tk.LEFT, padx=(8, 0))
+
+        self._btn_import_ai = ttk.Button(self._crest_btns_edit, text="Import AI Crest…", command=self._on_ai_import_crest_clicked)
+        self._btn_import_ai.pack(side=tk.LEFT, padx=(8, 0))
+
+        self._btn_preview_crest = ttk.Button(self._crest_btns_edit, text="Preview Changes", command=self._preview_crest_edits)
+        self._btn_preview_crest.pack(side=tk.LEFT, padx=(8, 0))
+
+        self._btn_revert_crest = ttk.Button(self._crest_btns_edit, text="Revert Changes", command=self._revert_crest_edits)
+        self._btn_revert_crest.pack(side=tk.LEFT, padx=(8, 0))
+        # Crest Cleanup panel is deferred until later in the UI pipeline
+
+        # Panel 2 (AI Import Settings) — hidden until the user clicks "Import AI Crest…"
+        self._ai_panel2_shown = False
+        self._ai_import_settings = ttk.LabelFrame(crest_box, text="AI Import Settings (import-time only)")
+        self._ai_import_settings.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+        self._ai_import_settings.grid_remove()
+        self._ai_import_settings.columnconfigure(1, weight=1)
+
+        # Vars (created here so pipeline helpers can read them)
+        self.ai_layout_var = tk.StringVar(value="Auto")
+        self.ai_bg_detect_var = tk.StringVar(value="No Change")
+        self.ai_bg_tol_var = tk.IntVar(value=30)
+
+        ttk.Label(self._ai_import_settings, text="Layout").grid(row=0, column=0, sticky="w", padx=(8, 6), pady=(6, 2))
+        self._ai_layout_combo = ttk.Combobox(self._ai_import_settings, textvariable=self.ai_layout_var, values=CREST_LAYOUT_OPTIONS, state="readonly", width=18)
+        self._ai_layout_combo.grid(row=0, column=1, sticky="w", padx=(0, 8), pady=(6, 2))
+
+        ttk.Label(self._ai_import_settings, text="Set Background As").grid(row=1, column=0, sticky="w", padx=(8, 6), pady=(2, 2))
+        bg_names = [n for (n, _idx) in CREST_BG_OPTIONS]
+        self._ai_bg_detect_combo = ttk.Combobox(self._ai_import_settings, textvariable=self.ai_bg_detect_var, values=bg_names, state="readonly", width=18)
+        self._ai_bg_detect_combo.grid(row=1, column=1, sticky="w", padx=(0, 8), pady=(2, 2))
+
+        ttk.Label(self._ai_import_settings, text="Background Tolerance").grid(row=2, column=0, sticky="w", padx=(8, 6), pady=(2, 6))
+        self._ai_bg_tol = ttk.Scale(self._ai_import_settings, from_=0, to=100, orient="horizontal", command=lambda _v: None)
+        self._ai_bg_tol.grid(row=2, column=1, sticky="ew", padx=(0, 8), pady=(2, 6))
+        # Tooltip (only meaningful once controls are locked after import)
+        try:
+            tip = "Revert and re-import to change these settings."
+            self._tooltips.append(_HoverTooltip(self._ai_layout_combo, tip))
+            self._tooltips.append(_HoverTooltip(self._ai_bg_detect_combo, tip))
+            self._tooltips.append(_HoverTooltip(self._ai_bg_tol, tip))
+        except Exception:
+            pass
+
+        try:
+            self._ai_bg_tol.set(int(self.ai_bg_tol_var.get()))
+        except Exception:
+            self._ai_bg_tol.set(30)
+
+        # Hide by default (progressive disclosure)
+        self._ai_import_settings.grid_remove()
+
+        # Panel 3 (Post-Import Refinement) — visible in edit mode, enabled only after AI import.
+        self._crest_refine_panel = ttk.LabelFrame(crest_box, text="Post-Import Refinement")
+        self._crest_refine_panel.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+        # Hidden until an indexed crest exists (AI import or PNG import)
+        self._crest_refine_panel.grid_remove()
+        self._crest_refine_panel.columnconfigure(1, weight=1)
+
+        # Vars (named to match existing preview_map_changes wiring)
+        self._bg_choice = tk.StringVar(value="No Change")
+        self._chk_simplify_var = tk.BooleanVar(value=False)
+        self._simplify_n = tk.StringVar(value="12")
+        self._chk_speckle_var = tk.BooleanVar(value=False)
+        self._speckle_strength = tk.StringVar(value="Low")
+
+        ttk.Label(self._crest_refine_panel, text="Change Background").grid(row=0, column=0, sticky="w", padx=(8, 6), pady=(6, 2))
+        bg_names2 = [n for (n, _idx) in CREST_BG_OPTIONS]
+        self._ref_bg_combo = ttk.Combobox(self._crest_refine_panel, textvariable=self._bg_choice, values=bg_names2, state="readonly", width=18)
+        self._ref_bg_combo.grid(row=0, column=1, sticky="w", padx=(0, 8), pady=(6, 2))
+
+        self._ref_simplify_chk = ttk.Checkbutton(self._crest_refine_panel, text="Simplify Colours", variable=self._chk_simplify_var)
+        self._ref_simplify_chk.grid(row=1, column=0, sticky="w", padx=(8, 6), pady=(2, 2))
+        self._ref_simplify_combo = ttk.Combobox(self._crest_refine_panel, textvariable=self._simplify_n, values=["4","6","8","12","16","24"], state="readonly", width=6)
+        self._ref_simplify_combo.grid(row=1, column=1, sticky="w", padx=(0, 8), pady=(2, 2))
+
+        self._ref_speckle_chk = ttk.Checkbutton(self._crest_refine_panel, text="Clean Small Speckles", variable=self._chk_speckle_var)
+        self._ref_speckle_chk.grid(row=2, column=0, sticky="w", padx=(8, 6), pady=(2, 6))
+        self._ref_speckle_combo = ttk.Combobox(self._crest_refine_panel, textvariable=self._speckle_strength, values=["Low","Medium","High"], state="readonly", width=10)
+        self._ref_speckle_combo.grid(row=2, column=1, sticky="w", padx=(0, 8), pady=(2, 6))
+
+        self._crest_refine_widgets = [
+            self._ref_bg_combo,
+            self._ref_simplify_chk,
+            self._ref_simplify_combo,
+            self._ref_speckle_chk,
+            self._ref_speckle_combo,
+        ]
+
+        # Hidden until crest editing mode is entered
+        self._crest_refine_panel.grid_remove()
+
+        self._crest_after_frame.grid_remove()
+        self._crest_ui_ready = True
+        # Apply master crest palette + palette override for accurate crest colours
+        try:
+            self._autoload_master_palette_for_crests()
+        except Exception:
+            pass
+        try:
+            self.crest_palette_on.set(True)
+        except Exception:
+            pass
+
+        self._update_crest_controls_state()
+        self._update_team_crest_previews()
+
+
+
+    def _build_mgr_tab(self):
+        f = self.tab_mgr
+        self.m_sel_var = tk.StringVar()
+        self.m_name = tk.StringVar()
+        self.m_rep = tk.StringVar()
+        self.m_class = tk.StringVar()
+        self.m_wins = tk.StringVar()
+        self.m_draws = tk.StringVar()
+        self.m_loss1 = tk.StringVar()
+        self.m_loss2 = tk.StringVar()
+        self.m_streak_w = tk.StringVar()
+        self.m_streak_l = tk.StringVar()
+        self.m_wins = tk.StringVar()
+        self.m_draws = tk.StringVar()
+        self.m_unk16 = tk.StringVar()
+        self.m_unk17 = tk.StringVar()
+        self.m_3032 = tk.StringVar()
+
+        top = ttk.Frame(f)
+        top.pack(fill=tk.X)
+        ttk.Label(top, text="Manager record").pack(side=tk.LEFT)
+        self.mgr_combo = ttk.Combobox(top, state="readonly", textvariable=self.m_sel_var, values=[])
+        self.mgr_combo.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(8, 0))
+        self.mgr_combo.bind("<<ComboboxSelected>>", lambda e: self.on_select_manager())
+
+        form = ttk.Frame(f)
+        form.pack(fill=tk.BOTH, expand=True, pady=(10, 0))
+
+        r = 0
+        self._row(form, r, "Name (0x00, 20)", ttk.Entry(form, textvariable=self.m_name)); r += 1
+        self._row(form, r, "Reputation (0x14)", ttk.Entry(form, textvariable=self.m_rep)); r += 1
+        self._row(form, r, "Status/Class (0x15)", ttk.Entry(form, textvariable=self.m_class)); r += 1
+
+        ttk.Separator(form, orient=tk.HORIZONTAL).grid(row=r, column=0, columnspan=2, sticky="ew", pady=10); r += 1
+
+        self._row(form, r, "Season losses A (0x28)", ttk.Entry(form, textvariable=self.m_loss1)); r += 1
+        self._row(form, r, "Season losses B (0x2C)", ttk.Entry(form, textvariable=self.m_loss2)); r += 1
+        self._row(form, r, "Win streak (0x3E)", ttk.Entry(form, textvariable=self.m_streak_w)); r += 1
+        self._row(form, r, "Loss streak (0x3F)", ttk.Entry(form, textvariable=self.m_streak_l)); r += 1
+
+        btns = ttk.Frame(f)
+        btns.pack(fill=tk.X, pady=(10, 0))
+        self.mgr_apply_btn = ttk.Button(btns, text="Apply MANAGER changes", command=self.apply_manager_changes, state="disabled")
+        self.mgr_apply_btn.pack(side=tk.LEFT)
+        self.mgr_reload_btn = ttk.Button(btns, text="Revert MANAGER", command=self.reload_current_manager, state="disabled")
+        self.mgr_reload_btn.pack(side=tk.LEFT, padx=(8, 0))
+
+        ttk.Label(
+            f,
+            text="MANAGERS.DAT record size is fixed at 0x40 bytes per record. Offsets used: name 0x00, rep 0x14, class 0x15, losses 0x28/0x2C, streak 0x3E/0x3F, wins 0x56, draws 0x58.",
+            wraplength=520
+        ).pack(anchor="w", pady=(8, 0))
+
+    def _infer_manager_rec_size(self, raw: bytes) -> int:
+        # Try common fixed sizes that are >= known minimum, choose smallest that divides file length.
+        candidates = [0x5A, 0x5C, 0x60, 0x64, 0x68, 0x70, 0x80, 0x90, 0xA0, 0x100]
+        candidates = [c for c in candidates if c >= MAN_MIN_REC_SIZE and (len(raw) % c == 0)]
+        if candidates:
+            return min(candidates)
+        # Fallback: if file length is multiple of 0x10-ish, pick closest that keeps at least 2 records
+        for c in range(MAN_MIN_REC_SIZE, MAN_MIN_REC_SIZE + 0x80):
+            if len(raw) % c == 0:
+                return c
+        # Last resort: assume minimal size
+        return MAN_MIN_REC_SIZE
+
+    def _load_managers_file_from_path(self, p: Path):
+        """Load a MANAGERS*.DAT file from a given path without prompting."""
+        raw = Path(p).read_bytes()
+        self.man_rec_size = MAN_REC_SIZE
+        if (len(raw) % MAN_REC_SIZE) != 0:
+            raise ValueError(f"Invalid MANAGERS.DAT length for 0x40-byte records. File size={len(raw)} is not divisible by {MAN_REC_SIZE}.")
+        self.managers_path = Path(p)
+        self.managers_data = bytearray(raw)
+        nrecs = len(self.managers_data) // self.man_rec_size
+        vals = []
+        for i in range(nrecs):
+            rec = bytes(self.managers_data[i*self.man_rec_size:(i+1)*self.man_rec_size])
+            nm = get_ascii(rec, MAN_OFF_NAME, MAN_LEN_NAME)
+            if not nm.strip():
+                nm = "EMPTY"
+            vals.append(f"{i:02d}  {nm}")
+        try:
+            self.mgr_combo["values"] = vals
+            if vals:
+                self.mgr_combo.current(0)
+                self.on_select_manager()
+        except Exception:
+            pass
+        try:
+            self.file_menu.entryconfig("Save MANAGERS", state="normal")
+            self.file_menu.entryconfig("Save MANAGERS As…", state="normal")
+        except Exception:
+            pass
+        try:
+            self.status_var.set(f"Loaded {self.managers_path.name} ({nrecs} managers, rec=0x{self.man_rec_size:X}).")
+        except Exception:
+            pass
+        self._sync_search_state()
+
+    def open_managers_file(self):
+        self._enter_manual_mode_clear_db("opened MANAGERS file")
+
+        try:
+            p = filedialog.askopenfilename(
+                title="Open MANAGERS.DAT / MANAGERL.DAT / MANAGER.DAT",
+                filetypes=[("DAT files", "*.DAT"), ("All files", "*.*")]
+            )
+            if not p:
+                return
+            try:
+                self._load_managers_file_from_path(Path(p))
+            except Exception as e:
+                messagebox.showerror("Invalid MANAGERS file", str(e))
+                return
+
+
+        except Exception as e:
+            import traceback
+            messagebox.showerror("open_managers_file error", f"Failed: {e}\n\n{traceback.format_exc()}")
+
+        # Ensure search UI stays in sync after loading managers (no-op if not in search mode)
+        self._sync_search_state()
+
+    def save_managers_file(self):
+        if not self.managers_path or self.managers_data is None:
+            return
+        self.managers_path.write_bytes(bytes(self.managers_data))
+        self.status_var.set(f"Saved MANAGERS to {self.managers_path.name}")
+
+    def save_managers_as(self):
+        if self.managers_data is None:
+            return
+        p = filedialog.asksaveasfilename(
+            title="Save MANAGERS As",
+            defaultextension=".DAT",
+            filetypes=[("DAT files", "*.DAT"), ("All files", "*.*")]
+        )
+        if not p:
+            return
+        Path(p).write_bytes(bytes(self.managers_data))
+        self.status_var.set(f"Saved MANAGERS as {Path(p).name}")
+
+    def on_select_manager(self):
+        if self.managers_data is None or self.man_rec_size is None:
+            self.current_manager_index = None
+            self.mgr_apply_btn.config(state="disabled")
+            self.mgr_reload_btn.config(state="disabled")
+            return
+        sel = self.mgr_combo.current()
+        if sel < 0:
+            return
+        self.current_manager_index = sel
+        self._load_manager_record(sel)
+        self.mgr_apply_btn.config(state="normal")
+        self.mgr_reload_btn.config(state="normal")
+
+    def _mgr_slice(self, idx: int) -> slice:
+        off = idx * self.man_rec_size
+        return slice(off, off + self.man_rec_size)
+
+    def _load_manager_record(self, idx: int):
+        rec = bytes(self.managers_data[self._mgr_slice(idx)])
+        self.m_name.set(get_ascii(rec, MAN_OFF_NAME, MAN_LEN_NAME))
+        rep = _safe_u8(rec, MAN_OFF_REP)
+        cls = _safe_u8(rec, MAN_OFF_CLASS)
+        self.m_rep.set("" if rep is None else str(rep))
+        self.m_class.set("" if cls is None else str(cls))
+
+        b16 = _safe_u8(rec, 0x16)
+        b17 = _safe_u8(rec, 0x17)
+        self.m_unk16.set("" if b16 is None else str(b16))
+        self.m_unk17.set("" if b17 is None else str(b17))
+
+        self.m_3032.set(f"{rec[0x30]:02X} {rec[0x31]:02X} {rec[0x32]:02X}")
+
+        sw = _safe_u8(rec, MAN_OFF_STREAK_WINS)
+        sl = _safe_u8(rec, MAN_OFF_STREAK_LOSSES)
+        self.m_streak_w.set("" if sw is None else str(sw))
+        self.m_streak_l.set("" if sl is None else str(sl))
+
+        w = _safe_u8(rec, MAN_OFF_SEASON_WINS)
+        d = _safe_u8(rec, MAN_OFF_SEASON_DRAWS)
+        self.m_wins.set("" if w is None else str(w))
+        self.m_draws.set("" if d is None else str(d))
+
+    def apply_manager_changes(self):
+        if self.current_manager_index is None:
+            return
+        idx = self.current_manager_index
+        sl = self._mgr_slice(idx)
+        rec = bytearray(self.managers_data[sl])
+
+        put_ascii(rec, MAN_OFF_NAME, MAN_LEN_NAME, self.m_name.get())
+
+        def put_u8(off, sval):
+            try:
+                v = int(str(sval).strip() or "0")
+            except Exception:
+                v = 0
+            rec[off] = v & 0xFF
+
+        put_u8(MAN_OFF_REP, self.m_rep.get())
+        put_u8(MAN_OFF_CLASS, self.m_class.get())
+        put_u8(0x16, self.m_unk16.get())
+        put_u8(0x17, self.m_unk17.get())
+
+        parts = str(self.m_3032.get()).strip().split()
+        if len(parts) == 3:
+            try:
+                rec[0x30] = int(parts[0], 16) & 0xFF
+                rec[0x31] = int(parts[1], 16) & 0xFF
+                rec[0x32] = int(parts[2], 16) & 0xFF
+            except Exception:
+                pass
+
+        put_u8(MAN_OFF_STREAK_WINS, self.m_streak_w.get())
+        put_u8(MAN_OFF_STREAK_LOSSES, self.m_streak_l.get())
+        put_u8(MAN_OFF_SEASON_WINS, self.m_wins.get())
+        put_u8(MAN_OFF_SEASON_DRAWS, self.m_draws.get())
+
+        self.managers_data[sl] = rec
+        self.status_var.set("Manager record updated (not yet saved)")
+
+    def reload_current_manager(self):
+        if self.current_manager_index is None:
+            return
+        self._load_manager_record(self.current_manager_index)
+
+    # ---- File operations ----
+
+    # ---- TEAM*.DAT operations ----
+    def _find_team_dat_default(self, league: str) -> Optional[Path]:
+        here = Path(__file__).resolve().parent
+        if league == "Premier League":
+            candidates = [here / "TEAM1.DAT", Path.cwd() / "TEAM1.DAT", Path("/mnt/data/TEAM1.DAT")]
+        elif league == "1st Division":
+            candidates = [here / "TEAM2.DAT", Path.cwd() / "TEAM2.DAT", Path("/mnt/data/TEAM2.DAT")]
+        else:
+            candidates = []
+        for p in candidates:
+            if p.exists():
+                return p
+        return None
+
+    def _after_team_loaded(self):
+        """Run the same UI refresh logic as open_team_file after team_data/team_path are set."""
+        # Ensure club dropdown is populated even if a PLAYER file isn't loaded yet.
+        if getattr(self, "team_league_name", None):
+            if self.league_name is None:
+                self.league_name = self.team_league_name
+            if (not self.playable_clubs) or (self.team_league_name != self.league_name):
+                self.playable_clubs = playable_clubs_for_league(self.all_clubs, self.team_league_name)
+                self.club_to_offset = {name: i * SQUAD_BYTES for i, (name, rep, idx) in enumerate(self.playable_clubs)}
+                try:
+                    self.team_combo["values"] = [name for (name, rep, idx) in self.playable_clubs]
+                    if self.playable_clubs:
+                        self.team_combo.current(0)
+                        self.current_club = self.team_var.get()
+                except Exception:
+                    pass
+        # Apply icons + master palette and refresh crest preview
+        try:
+            ip = self._find_icons_chr(self.team_path.parent if self.team_path else None)
+            if ip:
+                self._load_icons_chr(ip)
+        except Exception:
+            pass
+        try:
+            self._autoload_master_palette_for_crests()
+        except Exception:
+            pass
+        try:
+            self.crest_palette_on.set(True)
+        except Exception:
+            pass
+        try:
+            self._update_team_crest_previews()
+        except Exception:
+            pass
+
+
+        # If user manually loads a TEAM file while a mismatched PLAYER league is active, clear players to avoid stale/wrong squads.
+        try:
+            if (not getattr(self, "db_mode", False)
+                    and self.data is not None
+                    and self.league_name is not None
+                    and self.team_league_name != self.league_name):
+                self.data = None
+                self.player_path = None
+                try:
+                    self.player_list.delete(0, tk.END)
+                except Exception:
+                    pass
+                try:
+                    self._log_status(f"Loaded {self.team_path.name} ({self.team_league_name}); cleared PLAYER data (league mismatch)")
+                    try:
+                        self._autoswitch_saved_slot_from_path(Path(p))
+                    except Exception:
+                        pass
+
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    def _load_team_file_from_path(self, p: Path):
+        """Load a TEAM*.DAT file from a given path without prompting."""
+        raw = Path(p).read_bytes()
+        if len(raw) % TEAM_REC_SIZE != 0:
+            raise ValueError(f"File size {len(raw)} is not a multiple of {TEAM_REC_SIZE}.")
+        data = bytearray(raw)
+        teams = len(data) // TEAM_REC_SIZE
+        league_name = None
+        if teams == (PL_LAST_IDX - PL_FIRST_IDX + 1):
+            league_name = "Premier League"
+        elif teams == (DIV1_LAST_IDX - DIV1_FIRST_IDX + 1):
+            league_name = "1st Division"
+        else:
+            raise ValueError(f"Unsupported TEAM file team count: {teams} (expected 22 or 24)")
+    
+        # Store in TEAM1/TEAM2 slots if filename matches, otherwise just set current
+        name = Path(p).name.upper()
+        if name == "TEAM1.DAT":
+            self.team1_path = Path(p)
+            self.team1_data = data
+        elif name == "TEAM2.DAT":
+            self.team2_path = Path(p)
+            self.team2_data = data
+    
+        # Keep existing behaviour: this becomes the active TEAM file in the editor
+        self.team_path = Path(p)
+        self.team_data = data
+        self.team_league_name = league_name
+    
+        return league_name
+
+    def open_team_file(self):
+        self._enter_manual_mode_clear_db("opened TEAM file")
+
+        try:
+            p = filedialog.askopenfilename(
+                title="Open TEAM1.DAT (PL) or TEAM2.DAT (1st Division)",
+                filetypes=[("DAT files", "*.DAT"), ("All files", "*.*")]
+            )
+            if not p:
+                return
+            try:
+                self._load_team_file_from_path(Path(p))
+            except Exception as e:
+                messagebox.showerror("Invalid TEAM file", str(e))
+                return
+
+            # Ensure club dropdown is populated even if a PLAYER file isn't loaded yet.
+            if self.team_league_name:
+                # If no player league is active, temporarily treat the TEAM league as active for selection purposes.
+                if self.league_name is None:
+                    self.league_name = self.team_league_name
+
+                # If we don't yet have a playable club list (or it's for another league), rebuild it from CLUBS.DAT.
+                if (not self.playable_clubs) or (self.team_league_name != self.league_name):
+                    self.playable_clubs = playable_clubs_for_league(self.all_clubs, self.team_league_name)
+                    self.club_to_offset = {name: i * SQUAD_BYTES for i, (name, rep, idx) in enumerate(self.playable_clubs)}
+                    self.team_combo["values"] = [name for (name, rep, idx) in self.playable_clubs]
+                    if self.playable_clubs:
+                        self.team_combo.current(0)
+                        # If we don't have player data loaded, we still want team editing to work.
+                        self.current_club = self.team_var.get()
+                        self._after_team_loaded()
+                        try:
+                            self.on_select_team()
+                        except Exception:
+                            pass
+
+                        # Auto-revert crest edits when switching teams
+                        self._crest_auto_revert()
+                        self._update_team_crest_previews()
+
+            # Ensure dropdowns are populated even if no PLAYER file is loaded.
+            self.ensure_clubs_loaded()
+
+            self.file_menu.entryconfig("Save TEAM", state="normal")
+            self.file_menu.entryconfig("Save TEAM As…", state="normal")
+
+            if self.league_name and self.team_league_name == self.league_name and self.current_club:
+                self._load_team_for_current_club()
+
+            self.status_var.set(f"Loaded {self.team_path.name} ({self.team_league_name}).")
+            try:
+                self._autoswitch_saved_slot_from_path(Path(p))
+            except Exception:
+                pass
+
+            # Auto-load ICONS.CHR + MasterPalette.json for crest previews
+            try:
+                ip = self._find_icons_chr(self.team_path.parent if self.team_path else None)
+                if ip:
+                    self._load_icons_chr(ip)
+            except Exception:
+                pass
+            try:
+                self._autoload_master_palette_for_crests()
+            except Exception:
+                pass
+            try:
+                self.crest_palette_on.set(True)
+            except Exception:
+                pass
+            self._update_team_crest_previews()
+
+
+        except Exception as e:
+            import traceback
+            messagebox.showerror('open_team_file error', 'Failed: %s\n\n%s' % (e, traceback.format_exc()))
+            return
+    def save_team_file(self):
+        if not self.team_path or self.team_data is None:
+            return
+        self.team_path.write_bytes(bytes(self.team_data))
+        self.status_var.set(f"Saved TEAM to {self.team_path.name}")
+
+    def save_team_as(self):
+        if self.team_data is None:
+            return
+        p = filedialog.asksaveasfilename(
+            title="Save TEAM As",
+            defaultextension=".DAT",
+            filetypes=[("DAT files", "*.DAT"), ("All files", "*.*")]
+        )
+        if not p:
+            return
+        Path(p).write_bytes(bytes(self.team_data))
+        self.status_var.set(f"Saved TEAM as {Path(p).name}")
+
+    def _team_index_for_current_club(self) -> Optional[int]:
+        if not self.current_club or not self.playable_clubs:
+            return None
+        names = [n for (n, _rep, _idx) in self.playable_clubs]
+        try:
+            return names.index(self.current_club)
+        except ValueError:
+            return None
+
+    def _load_team_for_current_club(self):
+        if self.team_data is None:
+            if hasattr(self, "team_apply_btn"):
+                self.team_apply_btn.config(state="disabled")
+                self.team_reload_btn.config(state="disabled")
+            return
+        # Allow TEAM editing if no PLAYER file is loaded yet.
+        # In DB mode we expect TEAM/PLAYER leagues to be routed consistently; in manual mode allow TEAM view regardless.
+        if getattr(self, "db_mode", False) and self.league_name is not None and self.team_league_name != self.league_name:
+            if hasattr(self, "team_apply_btn"):
+                self.team_apply_btn.config(state="disabled")
+                self.team_reload_btn.config(state="disabled")
+            return
+        t_idx = self._team_index_for_current_club()
+        if t_idx is None:
+            self.team_apply_btn.config(state="disabled")
+            self.team_reload_btn.config(state="disabled")
+            return
+        self._load_team_record(t_idx)
+        self.team_apply_btn.config(state="normal")
+        self.team_reload_btn.config(state="normal")
+
+    def _team_slice(self, team_index: int) -> slice:
+        off = team_index * TEAM_REC_SIZE
+        return slice(off, off + TEAM_REC_SIZE)
+
+    def _load_team_record(self, team_index: int):
+        rec = bytes(self.team_data[self._team_slice(team_index)])
+        # Display name should reflect the live CLUBS.DAT name for this slot when available.
+        try:
+            if getattr(self, "playable_clubs", None) and 0 <= team_index < len(self.playable_clubs):
+                self.t_teamname.set(self.playable_clubs[team_index][0])
+            else:
+                self.t_teamname.set(TEAM_ORDER[team_index])
+        except Exception:
+            self.t_teamname.set(getattr(self, "current_club", ""))
+        self.t_manager.set(get_ascii(rec, TEAM_OFF_MANAGER, TEAM_LEN_MANAGER))
+        self.t_stadium.set(get_ascii(rec, TEAM_OFF_STADIUM, TEAM_LEN_STADIUM))
+        self.t_city.set(get_ascii(rec, TEAM_OFF_CITY, TEAM_LEN_CITY))
+        self.t_nick.set(get_ascii(rec, TEAM_OFF_NICK, TEAM_LEN_NICK))
+        self.t_rep.set(str(rec[TEAM_OFF_REP]))
+        self.t_col1.set(str(rec[TEAM_OFF_COL1]))
+        self.t_col2.set(str(rec[TEAM_OFF_COL2]))
+        self.t_budget.set(str(u16be(rec[TEAM_OFF_BUDGET:TEAM_OFF_BUDGET + 2])))
+
+    def apply_team_changes(self):
+        if self.team_data is None or self.team_league_name != self.league_name:
+            return
+        t_idx = self._team_index_for_current_club()
+        if t_idx is None:
+            return
+        sl = self._team_slice(t_idx)
+        rec = memoryview(self.team_data)[sl]
+
+        set_ascii(rec, TEAM_OFF_MANAGER, TEAM_LEN_MANAGER, self.t_manager.get())
+        set_ascii(rec, TEAM_OFF_STADIUM, TEAM_LEN_STADIUM, self.t_stadium.get())
+        set_ascii(rec, TEAM_OFF_CITY, TEAM_LEN_CITY, self.t_city.get())
+        set_ascii(rec, TEAM_OFF_NICK, TEAM_LEN_NICK, self.t_nick.get())
+
+        try:
+            rep = int(self.t_rep.get() or 0)
+            col1 = int(self.t_col1.get() or 0)
+            col2 = int(self.t_col2.get() or 0)
+            budget = int(self.t_budget.get() or 0)
+        except ValueError:
+            messagebox.showerror("Invalid value", "Reputation/colours/budget must be integers.")
+            return
+
+        rec[TEAM_OFF_REP] = max(0, min(255, rep))
+        rec[TEAM_OFF_COL1] = max(0, min(255, col1))
+        rec[TEAM_OFF_COL2] = max(0, min(255, col2))
+        set_u16be(rec, TEAM_OFF_BUDGET, max(0, min(65535, budget)))
+
+        self.status_var.set(f"TEAM updated for {self.current_club}. Remember to Save TEAM.")
+
+    def reload_current_team(self):
+        self._load_team_for_current_club()
+
+    def ensure_clubs_loaded(self):
+        """Load CLUBS.DAT and populate playable club names for the current league."""
+        try:
+            base_dir = None
+            if getattr(self, 'player_path', None):
+                base_dir = Path(self.player_path).parent
+            elif getattr(self, 'team_path', None):
+                base_dir = Path(self.team_path).parent
+            else:
+                base_dir = Path.cwd()
+            clubs_path = base_dir / 'CLUBS.DAT'
+            if not clubs_path.exists():
+                clubs_path = Path.cwd() / 'CLUBS.DAT'
+            if not clubs_path.exists():
+                return
+            raw = clubs_path.read_bytes()
+            if len(raw) % CLUB_REC_SIZE != 0:
+                return
+            league = getattr(self, 'league_name', None) or getattr(self, 'team_league_name', None)
+            if league == '1st Division':
+                start, end = DIV1_FIRST_IDX, DIV1_LAST_IDX
+            else:
+                start, end = PL_FIRST_IDX, PL_LAST_IDX
+            clubs = []
+            for idx0 in range(start, end + 1):
+                rec = raw[idx0*CLUB_REC_SIZE:(idx0+1)*CLUB_REC_SIZE]
+                name = rec[:15].decode('ascii', errors='ignore').rstrip(' ')
+                rep = rec[15]
+                clubs.append((name, rep, idx0 - start))
+            self.playable_clubs = clubs
+            self.team_combo['values'] = [n for (n, _rep, _i) in self.playable_clubs]
+            self.player_team_combo['values'] = [n for (n, _rep, _i) in self.playable_clubs]
+        except Exception:
+            return
+
+    def _load_player_file_from_path(self, p: Path):
+        """Load a PLAYER*.DAT file from a given path without prompting."""
+        raw = Path(p).read_bytes()
+        if len(raw) % REC_SIZE != 0:
+            raise ValueError(f"File size {len(raw)} is not a multiple of {REC_SIZE}.")
+        self.player_path = Path(p)
+        self.data = bytearray(raw)
+    
+        squads = len(self.data) // SQUAD_BYTES
+        if squads == (PL_LAST_IDX - PL_FIRST_IDX + 1):
+            self.league_name = "Premier League"
+            self.playable_clubs = playable_clubs_for_league(self.all_clubs, self.league_name)
+            self.squad_first_idx = PL_FIRST_IDX
+            self.squad_last_idx = PL_LAST_IDX
+        elif squads == (DIV1_LAST_IDX - DIV1_FIRST_IDX + 1):
+            self.league_name = "1st Division"
+            self.playable_clubs = playable_clubs_for_league(self.all_clubs, self.league_name)
+            self.squad_first_idx = DIV1_FIRST_IDX
+            self.squad_last_idx = DIV1_LAST_IDX
+        else:
+            raise ValueError(f"Opened file contains {squads} squads. Editor supports PL (22) and 1st Division (24).")
+    
+        # Populate club dropdown
+        self.club_to_offset = {name: i * SQUAD_BYTES for i, (name, rep, idx) in enumerate(self.playable_clubs)}
+        try:
+            self.team_combo["values"] = [name for (name, rep, idx) in self.playable_clubs]
+            if self.playable_clubs:
+                self.team_combo.current(0)
+                self.current_club = self.team_var.get()
+        except Exception:
+            pass
+    
+        # Enable buttons/menu items similarly to open_player_file
+        try:
+            self.file_menu.entryconfig("Save", state="normal")
+            self.file_menu.entryconfig("Save As…", state="normal")
+        except Exception:
+            pass
+        try:
+            self.apply_btn.config(state="normal")
+            self.revert_btn.config(state="normal")
+            self.god_btn.config(state="normal")
+            if hasattr(self, 'god_btn_attr'):
+                self.god_btn_attr.config(state="normal")
+            self.god_team_btn.config(state="normal")
+            if hasattr(self, 'god_team_btn_attr'):
+                self.god_team_btn_attr.config(state="normal")
+        except Exception:
+            pass
+    
+        # Refresh player list
+        try:
+            self.on_select_team()
+        except Exception:
+            pass
+
+    def open_player_file(self):
+        self._enter_manual_mode_clear_db("opened PLAYER file")
+
+        p = filedialog.askopenfilename(
+            title="Open PLAYER1/PLAYER1S (PL) or PLAYER2 (1st Division)",
+            filetypes=[("DAT files", "*.DAT"), ("All files", "*.*")]
+        )
+        if not p:
+            return
+        try:
+            self._load_player_file_from_path(Path(p))
+            self.status_var.set(f"Loaded {Path(p).name} ({self.league_name}).")
+            try:
+                self._autoswitch_saved_slot_from_path(Path(p))
+            except Exception:
+                pass
+
+        except Exception as e:
+            messagebox.showerror("Invalid PLAYER file", str(e))
+            return
+
+
+        # Auto-load matching TEAM*.DAT if present (optional)
+        default_team = self._find_team_dat_default(self.league_name)
+        if default_team and (self.team_path is None or self.team_league_name != self.league_name):
+            try:
+                rawt = default_team.read_bytes()
+                if len(rawt) % TEAM_REC_SIZE == 0:
+                    self.team_path = default_team
+                    self.team_data = bytearray(rawt)
+                    self.team_league_name = self.league_name
+                    self.file_menu.entryconfig("Save TEAM", state="normal")
+                    self.file_menu.entryconfig("Save TEAM As…", state="normal")
+                    self._load_team_for_current_club()
+            except Exception:
+                pass
+        # Enable/disable Search tab controls now that PLAYER data is loaded
+        self._sync_search_state()
+
+
+    def save_player_file(self):
+        if not self.player_path or self.data is None:
+            return
+        self.player_path.write_bytes(bytes(self.data))
+        self.status_var.set(f"Saved to {self.player_path.name}")
+
+    def save_as(self):
+        if self.data is None:
+            return
+        p = filedialog.asksaveasfilename(
+            title="Save As",
+            defaultextension=".DAT",
+            filetypes=[("DAT files", "*.DAT"), ("All files", "*.*")]
+        )
+        if not p:
+            return
+        Path(p).write_bytes(bytes(self.data))
+        self.status_var.set(f"Saved as {Path(p).name}")
+
+    # ---- Team + player selection ----
+    def on_select_team(self):
+        # Selecting a team exits Search mode (restores normal 20-man squad view)
+        if getattr(self, "search_mode", False):
+            self.clear_search_results(silent=True)
+        club = self.team_var.get()
+        self._db_switch_active_for_team(club)
+
+        if not club:
+            return
+        self.current_club = club
+        # Crest preview should always track the current team selection
+        if getattr(self, "_crest_editing_active", False):
+            # Team switch safety: silently abandon crest edit workspace
+            try:
+                self._revert_crest_edits()
+            except Exception:
+                pass
+            self._crest_editing_active = False
+            try:
+                self._update_crest_controls_state()
+            except Exception:
+                pass
+        try:
+            if getattr(self, "crest_palette_64", None) is None or len(getattr(self, "crest_palette_64", [])) < 64:
+                self._autoload_master_palette_for_crests()
+        except Exception:
+            pass
+        try:
+            self.crest_palette_on.set(True)
+        except Exception:
+            pass
+        self._update_team_crest_previews()
+
+
+        # Always refresh TEAM tab fields when switching clubs (independent of PLAYER file)
+        try:
+            self._load_team_for_current_club()
+        except Exception:
+            pass
+
+        # Refresh player list only if a PLAYER*.DAT is loaded.
+        if self.data is not None and club in self.club_to_offset:
+            self._populate_player_list(self.club_to_offset[club])
+            self.status_var.set(f"{club} — {self.league_name}")
+        else:
+            self.status_var.set(f"{club}")
+
+        # TEAM editing works as long as TEAM data is loaded.
+        self._load_team_for_current_club()
+
+    def _populate_player_list(self, squad_off: int):
+        self.player_list.delete(0, tk.END)
+
+        if self.data is None:
+            # No PLAYER file loaded; nothing to show.
+            return
+
+        # Build list of slots, pushing vacant records to the bottom.
+        # Vacant is typically indicated by Position=0x07 and/or Status=0x0C, and/or blank name.
+        slots = []
+        base_rec = squad_off // REC_SIZE
+        for slot in range(SQUAD_SIZE):
+            rec_idx = base_rec + slot
+            rec_off = rec_idx * REC_SIZE
+            rec = bytes(self.data[rec_off:rec_off + REC_SIZE])
+            fn = get_ascii(rec, 0x0C, 6)
+            sn = get_ascii(rec, 0x00, 12)
+            pos = rec[0x1C]
+            st = rec[0x1D]
+            is_blank = (fn.strip() == "" and sn.strip() == "")
+            is_vacant = (pos == 0x07) or (st == 0x0C) or is_blank
+            slots.append((is_vacant, slot, fn, sn))
+
+        # Sort: non-vacant first; keep original slot order within each group
+        slots.sort(key=lambda t: (t[0], t[1]))
+
+        # Save mapping from displayed row to actual slot index
+        self.display_to_slot = [t[1] for t in slots]
+
+        # Display rows as 01–20
+        for row, (_is_vacant, slot, fn, sn) in enumerate(slots, start=1):
+            self.player_list.insert(tk.END, f"{row:02d}  {fn} {sn}".strip())
+
+        self.apply_btn.config(state="disabled")
+        self.revert_btn.config(state="disabled")
+        self.god_btn.config(state="disabled")
+        if hasattr(self, 'god_btn_attr'):
+            self.god_btn_attr.config(state="disabled")
+        self.god_team_btn.config(state="normal")
+        if hasattr(self, 'god_team_btn_attr'):
+            self.god_team_btn_attr.config(state="normal")
+        self.current_player_index = None
+
+    def on_select_player(self):
+        if self.data is None:
+            return
+        sel = self.player_list.curselection()
+        if not sel:
+            return
+        row = sel[0]
+
+        # Search mode: list rows map to global record indices across all clubs.
+        if getattr(self, "search_mode", False):
+            if row < 0 or row >= len(self.search_results):
+                return
+            club_name, slot, rec_idx, _label = self.search_results[row]
+            # Jump the team combobox to the matched player's club, then load the player.
+            if club_name in (self.team_combo["values"] or ()):
+                # NOTE: We intentionally do *not* call on_select_team() here because that
+                # would exit Search mode and wipe the results list. Instead, we update
+                # the active club context + TEAM tab fields/crest previews directly.
+                self.team_var.set(club_name)
+                self.current_club = club_name
+                try:
+                    self._db_switch_active_for_team(club_name)
+                except Exception:
+                    pass
+                # Ensure the TEAM tab reflects the searched player's club when the user
+                # switches tabs (manager name, tactics, etc.), not just the crest.
+                try:
+                    if getattr(self, "crest_palette_64", None) is None or len(getattr(self, "crest_palette_64", [])) < 64:
+                        self._autoload_master_palette_for_crests()
+                except Exception:
+                    pass
+                try:
+                    self.crest_palette_on.set(True)
+                except Exception:
+                    pass
+                try:
+                    self._update_team_crest_previews()
+                except Exception:
+                    pass
+                try:
+                    self._load_team_for_current_club()
+                except Exception:
+                    pass
+            self.current_player_index = rec_idx
+            self._load_player(rec_idx)
+            self.apply_btn.config(state="normal")
+            self.revert_btn.config(state="normal")
+            self.god_btn.config(state="normal")
+            if hasattr(self, 'god_btn_attr'):
+                self.god_btn_attr.config(state="normal")
+            # Keep search list visible; do not repopulate squad list automatically.
+            return
+
+        # Normal mode: list rows map to current club squad slots.
+        if not self.current_club:
+            return
+        if row < 0 or row >= len(self.display_to_slot):
+            return
+        slot = self.display_to_slot[row]
+
+        base_rec = self.club_to_offset[self.current_club] // REC_SIZE
+        rec_idx = base_rec + slot
+        self.current_player_index = rec_idx
+        self._load_player(rec_idx)
+        self.apply_btn.config(state="normal")
+        self.revert_btn.config(state="normal")
+        self.god_btn.config(state="normal")
+        if hasattr(self, 'god_btn_attr'):
+            self.god_btn_attr.config(state="normal")
+
+    def _rec_slice(self, rec_index: int) -> slice:
+        off = rec_index * REC_SIZE
+        return slice(off, off + REC_SIZE)
+
+    def _compute_total_score(self, rec: bytes) -> int:
+        """
+        Total score = sum(core attributes) + assumed Morale(10) - negative modifiers.
+        Negatives used:
+          - 0x31 low nibble: Prone to Injury
+          - 0x31 high nibble: Prone to Bad Behaviour
+          - 0x34: Prone to Wild Tackling
+          - 0x35: Hidden total-score penalty
+        """
+        def hi_nib(b): return (b >> 4) & 0x0F
+        def lo_nib(b): return b & 0x0F
+
+        passing = hi_nib(rec[0x20]); shooting = lo_nib(rec[0x20])
+        control = int(rec[0x22] & 0x0F)
+        fitness = int(rec[0x23] & 0x0F)
+        stamina = hi_nib(rec[0x24]); heading = lo_nib(rec[0x24])
+        vision = hi_nib(rec[0x26]); tackling = lo_nib(rec[0x26])
+        reliability = hi_nib(rec[0x28]); influence = lo_nib(rec[0x28])
+        attitude = hi_nib(rec[0x2B]); experience = lo_nib(rec[0x2B])
+        speed = hi_nib(rec[0x2D]); marking = lo_nib(rec[0x2D])
+
+        # Freshness (0x2A) is an in-game value (0–255 in file; typically 0–20)
+        freshness = int(rec[0x2A] & 0xFF)
+
+        core_sum = (passing + shooting + control + fitness + stamina + heading +
+                    vision + tackling + reliability + influence + attitude +
+                    experience + speed + marking + freshness)
+
+        morale = 10
+
+        b31 = rec[0x31]
+        prone_injury = b31 & 0x0F
+        bad_beh = (b31 >> 4) & 0x0F
+        wild = rec[0x34] & 0xFF
+        hidden_pen = rec[0x35] & 0xFF
+
+        return int(core_sum + morale - prone_injury - bad_beh - wild - hidden_pen)
+
+    def _load_player(self, rec_index: int):
+        rec = bytes(self.data[self._rec_slice(rec_index)])
+
+        self.v_first.set(get_ascii(rec, 0x0C, 6))
+        self.v_surname.set(get_ascii(rec, 0x00, 12))
+        self.v_wages.set(str(str(u16be(rec[0x12:0x14]))))
+        self.v_value.set(str(str(u16be(rec[0x14:0x16]))))
+
+        self.v_pos.set(POS_LABELS.get(rec[0x1C], f"0x{rec[0x1C]:02X}"))
+        self.v_status.set(STATUS_LABELS.get(rec[0x1D], f"0x{rec[0x1D]:02X}"))
+
+        self.v_age.set(str(AGE_BASE - rec[0x1E]))
+        self.v_caps.set(str(rec[0x1F]))
+        self.v_fresh.set(str(rec[0x2A]))
+
+        # season
+        self.v_apps.set(str(rec[0x18]))
+        self.v_goals.set(str(rec[0x1A]))
+        self.v_cup.set(str(rec[0x1B]))
+        # Hat tricks / Penalty goals are packed in 0x2C (hi nibble / lo nibble)
+        b2c = rec[0x2C]
+        ht = (b2c >> 4) & 0x0F
+        pens = b2c & 0x0F
+        self.v_hat.set(str(ht))
+        self.v_pens.set(str(pens))
+        self.v_mom.set(str(rec[0x25]))
+        self.v_subapps.set(str(rec[0x27]))
+
+        # discipline
+        red, yellow = get_packed_pair(rec[0x21])
+        self.v_red.set(str(red))
+        self.v_yellow.set(str(yellow))
+        ht, pens = get_packed_pair(rec[0x2C])
+        self.v_penpts.set(str(rec[0x36]))
+        self.v_susp.set(str(rec[0x3D]))
+
+        # attributes
+        passing, shooting = get_packed_pair(rec[0x20])
+        self.stats["Passing"].set(str(passing))
+        self.stats["Shooting"].set(str(shooting))
+        self.stats["Control"].set(str(rec[0x22]))
+        self.stats["Fitness"].set(str(rec[0x23]))
+        stamina, heading = get_packed_pair(rec[0x24])
+        self.stats["Stamina"].set(str(stamina))
+        self.stats["Heading"].set(str(heading))
+        vision, tackling = get_packed_pair(rec[0x26])
+        self.stats["Vision"].set(str(vision))
+        self.stats["Tackling"].set(str(tackling))
+        rel, infl = get_packed_pair(rec[0x28])
+        self.stats["Reliability"].set(str(rel))
+        self.stats["Influence"].set(str(infl))
+        att, exp = get_packed_pair(rec[0x2B])
+        self.stats["Attitude"].set(str(att))
+        self.stats["Experience"].set(str(exp))
+        spd, mark = get_packed_pair(rec[0x2D])
+        self.stats["Speed"].set(str(spd))
+        self.stats["Marking"].set(str(mark))
+
+        # meta
+        self.v_gid.set(str(rec[0x17]))
+        self.v_transfer.set(str(rec[0x2F]))
+        self.v_neg.set(str(rec[0x35]))
+        self.v_flags.set(f"0x{rec[0x3B]:02X}")
+
+        # negatives
+        b31 = rec[0x31]
+        self.v_injury.set(str(b31 & 0x0F))
+        self.v_badbeh.set(str((b31 >> 4) & 0x0F))
+        self.v_wild.set(str(rec[0x34]))
+        self.v_total.set(str(self._compute_total_score(rec)))
+
+        # internals read-only
+        self.v_x16.set(f"{rec[0x16]} (0x{rec[0x16]:02X})")
+        self.v_x19.set(f"{rec[0x19]} (0x{rec[0x19]:02X})")
+        self.v_x29.set(f"{rec[0x29]} (0x{rec[0x29]:02X})")
+        self.v_x3c.set(f"{rec[0x3C]} (0x{rec[0x3C]:02X})")
+
+    def reload_current_player(self):
+        """Revert current player (and underlying PLAYER buffer) back to last-on-disk state.
+
+        In recent UI refactors, this button ended up only reloading the widgets
+        from the *in-memory* buffer (self.data), which meant it could no longer
+        discard unsaved edits. Here we restore the original behavior: re-read
+        the active PLAYER*.DAT from disk, replace the active buffer, then reload
+        the currently-selected player record.
+        """
+        if self.current_player_index is None:
+            return
+
+        # If we know where the active PLAYER file lives, re-read it to discard
+        # unsaved in-memory edits.
+        try:
+            if getattr(self, 'player_path', None) is not None:
+                p = Path(self.player_path)
+                if p.exists():
+                    raw = p.read_bytes()
+                    if len(raw) % REC_SIZE != 0:
+                        raise ValueError(f"PLAYER file size {len(raw)} is not a multiple of {REC_SIZE}.")
+                    self.data = bytearray(raw)
+
+                    # Keep DB-mode mirrors in sync (so switching leagues doesn't
+                    # bring back the edited buffer).
+                    if getattr(self, 'db_mode', False):
+                        try:
+                            if getattr(self, 'db_player1_path', None) and Path(self.db_player1_path) == p:
+                                self.db_player1_data = self.data
+                            if getattr(self, 'db_player2_path', None) and Path(self.db_player2_path) == p:
+                                self.db_player2_data = self.data
+                        except Exception:
+                            pass
+        except Exception as e:
+            try:
+                messagebox.showerror("Revert PLAYER", f"Failed to reload PLAYER file from disk:\n{e}")
+            except Exception:
+                pass
+
+        # Refresh the UI from the (now reverted) active buffer
+        self._load_player(self.current_player_index)
+
+    # ---- GOD logic (mutates underlying file buffer via memoryview) ----
+    def _apply_god_to_record(self, rec):
+        """
+        Max out desirable attributes for a single 0x40-byte player record (in-place).
+        - Max core attributes to 10
+        - Max freshness
+        - Heal injured roster state
+        - Clear negative traits (0x30–0x34)
+        - Clear hidden score penalty scalar (0x35)
+        - Clear suspension + penalty points
+        Does NOT touch: names, position, global id, internal bytes, captain/pen-taker flags.
+        """
+        # Core attributes to 10
+        set_packed_pair(rec, 0x20, 10, 10)  # Passing/Shooting
+        rec[0x22] = 10  # Control
+        rec[0x23] = 10  # Fitness
+        set_packed_pair(rec, 0x24, 10, 10)  # Stamina/Heading
+        set_packed_pair(rec, 0x26, 10, 10)  # Vision/Tackling
+        set_packed_pair(rec, 0x28, 10, 10)  # Reliability/Influence
+        set_packed_pair(rec, 0x2B, 10, 10)  # Attitude/Experience
+        set_packed_pair(rec, 0x2D, 10, 10)  # Speed/Marking
+
+        # Freshness max: UI 20 -> raw 40 (0x28) since stored doubled
+
+        # Heal roster injury flag: Injured -> Reserve (safe)
+        if rec[0x1D] == 0x0B:
+            rec[0x1D] = 0x09
+
+        # Clear negative traits (4 bytes) + wild-tackling modifier
+        rec[0x30] = 0
+        rec[0x31] = 0
+        rec[0x32] = 0
+        rec[0x33] = 0
+        rec[0x34] = 0
+
+        # Clear hidden total-score penalty scalar
+        rec[0x35] = 0
+
+        # Discipline clean-up
+        rec[0x3D] = 0  # weeks suspended
+        rec[0x36] = 0  # penalty points
+
+    def god_player(self):
+        if self.data is None or self.current_player_index is None:
+            return
+        rec = memoryview(self.data)[self._rec_slice(self.current_player_index)]
+        self._apply_god_to_record(rec)
+        self._load_player(self.current_player_index)
+        self.status_var.set("GOD applied to player (remember to Save).")
+
+    def god_team(self):
+        if self.data is None or not self.current_club:
+            return
+        squad_off = self.club_to_offset[self.current_club]
+        base_rec = squad_off // REC_SIZE
+
+        changed = 0
+        for slot in range(SQUAD_SIZE):
+            rec_idx = base_rec + slot
+            rec_view = memoryview(self.data)[self._rec_slice(rec_idx)]
+
+            # Skip vacant slots
+            fn = get_ascii(bytes(rec_view), 0x0C, 6).strip()
+            sn = get_ascii(bytes(rec_view), 0x00, 12).strip()
+            pos = rec_view[0x1C]
+            st = rec_view[0x1D]
+            is_blank = (fn == "" and sn == "")
+            is_vacant = (pos == 0x07) or (st == 0x0C) or is_blank
+            if is_vacant:
+                continue
+
+            self._apply_god_to_record(rec_view)
+            changed += 1
+
+        # Refresh list and clear player selection
+        self._populate_player_list(squad_off)
+        self.status_var.set(f"GOD applied to team ({changed} players). Remember to Save.")
+
+    # ---- Apply changes (mutates underlying file buffer via memoryview) ----
+    def apply_changes(self):
+        if self.data is None or self.current_player_index is None:
+            return
+
+        rec = memoryview(self.data)[self._rec_slice(self.current_player_index)]
+
+        try:
+            set_ascii(rec, 0x00, 12, self.v_surname.get())
+            set_ascii(rec, 0x0C, 6, self.v_first.get())
+
+            set_u16be(rec, 0x12, parse_int_auto(self.v_wages.get()))
+            set_u16be(rec, 0x14, parse_int_auto(self.v_value.get()))
+
+            if self.v_pos.get() in INV_POS:
+                rec[0x1C] = INV_POS[self.v_pos.get()]
+            if self.v_status.get() in INV_STATUS:
+                rec[0x1D] = INV_STATUS[self.v_status.get()]
+
+            age = max(15, min(60, int(float(self.v_age.get() or 0))))
+            rec[0x1E] = max(0, min(255, AGE_BASE - age))
+            rec[0x1F] = max(0, min(255, int(self.v_caps.get() or 0)))
+
+            fresh_ui = float(self.v_fresh.get() or 0)
+
+            rec[0x18] = max(0, min(255, int(self.v_apps.get() or 0)))
+            rec[0x1A] = max(0, min(255, int(self.v_goals.get() or 0)))
+            rec[0x1B] = max(0, min(255, int(self.v_cup.get() or 0)))
+            rec[0x25] = max(0, min(255, int(self.v_mom.get() or 0)))
+            rec[0x27] = max(0, min(255, int(self.v_subapps.get() or 0)))
+
+            set_packed_pair(rec, 0x21, int(self.v_red.get() or 0), int(self.v_yellow.get() or 0))
+            set_packed_pair(rec, 0x2C, int(self.v_hat.get() or 0), int(self.v_pens.get() or 0))
+            rec[0x36] = max(0, min(255, int(self.v_penpts.get() or 0)))
+            rec[0x3D] = max(0, min(255, int(self.v_susp.get() or 0)))
+
+            def stat(name): return max(0, min(10, int(self.stats[name].get() or 0)))
+            set_packed_pair(rec, 0x20, stat("Passing"), stat("Shooting"))
+            rec[0x22] = stat("Control")
+            rec[0x23] = stat("Fitness")
+            set_packed_pair(rec, 0x24, stat("Stamina"), stat("Heading"))
+            set_packed_pair(rec, 0x26, stat("Vision"), stat("Tackling"))
+            set_packed_pair(rec, 0x28, stat("Reliability"), stat("Influence"))
+            set_packed_pair(rec, 0x2B, stat("Attitude"), stat("Experience"))
+            set_packed_pair(rec, 0x2D, stat("Speed"), stat("Marking"))
+
+            rec[0x2F] = max(0, min(255, int(self.v_transfer.get() or 0)))
+
+            # Cap 0x35 at 0x00–0x20 (recommended safe editor range)
+            rec[0x35] = max(0, min(0x20, int(self.v_neg.get() or 0)))
+            # negatives (0x31 packed nibbles, 0x34 byte)
+            inj = max(0, min(15, int(self.v_injury.get() or 0)))
+            bad = max(0, min(15, int(self.v_badbeh.get() or 0)))
+            rec[0x31] = ((bad & 0x0F) << 4) | (inj & 0x0F)
+            rec[0x34] = max(0, min(255, int(self.v_wild.get() or 0)))
+
+
+
+            flags_s = self.v_flags.get().strip().lower()
+            flags = int(flags_s, 16) if flags_s.startswith("0x") else int(flags_s or 0)
+            rec[0x3B] = max(0, min(255, flags))
+
+        except Exception as e:
+            messagebox.showerror("Apply failed", str(e))
+            return
+
+        self._load_player(self.current_player_index)
+
+        # Refresh the visible row text for this player (preserve displayed numbering 01–20)
+        sel = self.player_list.curselection()
+        if sel:
+            row = sel[0]
+            prefix = f"{row + 1:02d}  "
+            self.player_list.delete(row)
+            self.player_list.insert(row, prefix + f"{self.v_first.get().strip()} {self.v_surname.get().strip()}".strip())
+            self.player_list.selection_set(row)
+
+        self.status_var.set("Changes applied (remember to Save).")
+
+
+    # =========================
+    # MAP viewer (indexed 8-bit)
+    # =========================
+
+    def _load_palette_any(self, path: Path) -> List[Tuple[int, int, int]]:
+        """Load a 256-colour palette for .MAP previews.
+
+        Supports:
+          - .json: expects {"colors":[[r,g,b],...]} (like menu_ui_palette_256.json)
+          - .gpl: GIMP Palette
+          - .pal: raw 768-byte RGB triplets OR JASC-PAL text
+
+        Returns list of 256 (r,g,b) tuples.
+        """
+        p = Path(path)
+        ext = p.suffix.lower()
+
+        # Start with fallback palette
+        pal = list(self._palette256())
+
+        try:
+            if ext == ".json":
+                data = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and "colors" in data and isinstance(data["colors"], list):
+                    arr = data["colors"]
+                    for i, rgb in enumerate(arr[:256]):
+                        if isinstance(rgb, (list, tuple)) and len(rgb) >= 3:
+                            pal[i] = (int(rgb[0]) & 255, int(rgb[1]) & 255, int(rgb[2]) & 255)
+                return pal
+
+            if ext == ".gpl":
+                lines = p.read_text(encoding="utf-8", errors="ignore").splitlines()
+                idx = 0
+                for line in lines:
+                    s = line.strip()
+                    if not s or s.startswith("#"):
+                        continue
+                    low = s.lower()
+                    if low.startswith("gimp palette") or low.startswith("name:") or low.startswith("columns:"):
+                        continue
+                    parts = s.split()
+                    if len(parts) >= 3:
+                        try:
+                            r = int(parts[0]); g = int(parts[1]); b = int(parts[2])
+                            if idx < 256:
+                                pal[idx] = (r & 255, g & 255, b & 255)
+                                idx += 1
+                        except Exception:
+                            pass
+                return pal
+
+            if ext == ".pal":
+                raw = p.read_bytes()
+
+                # JASC-PAL (text)
+                if raw.startswith(b"JASC-PAL"):
+                    txt = raw.decode("ascii", errors="ignore").splitlines()
+                    idx = 0
+                    for line in txt:
+                        line = line.strip()
+                        if not line or line.startswith("JASC-PAL") or line == "0100" or line.isdigit():
+                            continue
+                        parts = line.split()
+                        if len(parts) >= 3:
+                            try:
+                                r = int(parts[0]); g = int(parts[1]); b = int(parts[2])
+                                if idx < 256:
+                                    pal[idx] = (r & 255, g & 255, b & 255)
+                                    idx += 1
+                            except Exception:
+                                pass
+                    return pal
+
+                # Raw RGB triplets (768 bytes)
+                if len(raw) >= 768:
+                    for i in range(256):
+                        pal[i] = (raw[i*3], raw[i*3+1], raw[i*3+2])
+                    return pal
+
+        except Exception:
+            pass
+
+        return pal
+
+    def _ppm_from_indexed(self, pixels: bytes, w: int, h: int, pal: List[Tuple[int, int, int]]) -> bytes:
+        """Build a binary PPM (P6) image from indexed pixels using palette.
+
+        Tk PhotoImage can load PPM bytes via PhotoImage(data=...).
+        """
+        header = f"P6\n{w} {h}\n255\n".encode("ascii")
+        out = bytearray(w * h * 3)
+        o = 0
+        # pixels length assumed w*h
+        for i in range(w * h):
+            r, g, b = pal[pixels[i]]
+            out[o] = r
+            out[o + 1] = g
+            out[o + 2] = b
+            o += 3
+        return header + bytes(out)
+
+    def _guess_map_sizes(self, nbytes: int) -> List[Tuple[int, int, int]]:
+        """Return candidate (skip, w, h) triples to quickly try decoding."""
+        common_w = [16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 120, 128, 160, 176, 192, 200, 224, 240, 256, 320]
+        common_h = [16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 120, 128, 160, 176, 192, 200, 224, 240, 256, 320]
+        skips = [0, 4, 8, 16, 32, 64, 128, 256]
+
+        cands: List[Tuple[int, int, int]] = []
+        for skip in skips:
+            if nbytes <= skip:
+                continue
+            usable = nbytes - skip
+            for w in common_w:
+                if w > 0 and usable % w == 0:
+                    h = usable // w
+                    if h in common_h:
+                        cands.append((skip, w, h))
+
+        # square-ish fallback guesses
+        for skip in skips:
+            usable = nbytes - skip
+            if usable <= 0:
+                continue
+            root = int(usable ** 0.5)
+            for w in range(max(8, root - 8), root + 9):
+                if w > 0 and usable % w == 0:
+                    h = usable // w
+                    if 8 <= w <= 512 and 8 <= h <= 512:
+                        cands.append((skip, w, h))
+
+        # de-dupe preserving order
+        seen = set()
+        out = []
+        for t in cands:
+            if t not in seen:
+                seen.add(t)
+                out.append(t)
+        return out[:40]
+
+    def _build_maps_tab(self):
+        f = self.tab_maps
+        f.columnconfigure(0, weight=1)
+        f.columnconfigure(1, weight=3)
+
+        # State
+        self.map_path: Optional[Path] = None
+        self.map_bytes: Optional[bytes] = None
+        self.map_palette: List[Tuple[int, int, int]] = list(self._palette256())
+        self.map_palette_vga6 = tk.BooleanVar(value=True)  # quantize to VGA 6-bit DAC
+        # Crest palette override (indices 0..63) used for ICONS.CHR / crests preset
+        self.crest_palette_on = tk.BooleanVar(value=False)
+        self.crest_force_master_on_import = tk.BooleanVar(value=True)  # Force palette indices to match master map on import
+        self.crest_palette_name = tk.StringVar(value="Template")
+        self.crest_palette_64: List[Tuple[int,int,int]] = list(CREST_TEMPLATE_64)
+        self.map_preset_kind: str = ""
+
+        self.map_w = tk.StringVar(value="0")
+        self.map_h = tk.StringVar(value="0")
+        self.map_skip = tk.StringVar(value="0")
+        self.map_stride = tk.StringVar(value="0")  # 0 => width
+        self.map_record_stride = tk.StringVar(value="0")  # 0 => tile_bytes (tileset mode)
+        self.map_record_header = tk.StringVar(value="0")  # bytes to skip at start of each record (tileset mode)
+
+        self.map_info = tk.StringVar(value="No map loaded.")
+        self.map_guess_var = tk.StringVar(value="")
+        self.map_auto_apply = tk.BooleanVar(value=True)
+
+        # Tileset mode (treat file as sequential tiles of tile_w x tile_h bytes)
+        self.map_tileset_mode = tk.BooleanVar(value=False)
+        self.map_tile_w = tk.StringVar(value="16")
+        self.map_tile_h = tk.StringVar(value="16")
+        self.map_tile_index = tk.StringVar(value="0")
+        # Keep Before/After previews in sync when stepping tile index
+        self.map_tile_index.trace_add("write", self._on_map_tile_index_change)
+        self.map_tiles_info = tk.StringVar(value="Tileset: off")
+
+        left = ttk.Frame(f)
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
+        left.columnconfigure(0, weight=1)
+
+        btnrow = ttk.Frame(left)
+        btnrow.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        ttk.Button(btnrow, text="Open .MAP / .CHR…", command=self.open_map_file).pack(side=tk.LEFT)
+        ttk.Button(btnrow, text="Save as…", command=self.save_map_as).pack(side=tk.LEFT, padx=(8, 0))
+        ttk.Button(btnrow, text="Load palette…", command=self.load_map_palette).pack(side=tk.LEFT, padx=(8, 0))
+        ttk.Checkbutton(btnrow, text="VGA 6-bit", variable=self.map_palette_vga6, command=self.render_map_preview).pack(side=tk.LEFT, padx=(8, 0))
+        ttk.Button(btnrow, text="Load flag palette", command=self.load_flag_palette).pack(side=tk.LEFT, padx=(8, 0))
+
+        presets = ttk.LabelFrame(left, text="Presets", padding=6)
+        presets.grid(row=1, column=0, sticky="ew", pady=(0, 8))
+        ttk.Button(presets, text="Flags 32×32 (seq)", command=lambda: self.apply_map_preset("flags32")).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(presets, text="Flags 48×48 (seq)", command=lambda: self.apply_map_preset("flags48")).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(presets, text="Tiles 16×16 (seq)", command=lambda: self.apply_map_preset("tiles16")).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(presets, text="Bitmap 96×115", command=lambda: self.apply_map_preset("bitmap")).pack(side=tk.LEFT)
+        ttk.Button(presets, text="Crests 78×64 (ICONS)", command=lambda: self.apply_map_preset("crests78x64")).pack(side=tk.LEFT, padx=(6, 0))
+
+        crestf = ttk.LabelFrame(left, text="Crest palette (ICONS.CHR)", padding=6)
+        crestf.grid(row=2, column=0, sticky="ew", pady=(0, 8))
+        crestf.columnconfigure(0, weight=1)
+
+        ttk.Checkbutton(
+            crestf,
+            text="Override palette indices 0–63 when previewing crests",
+            variable=self.crest_palette_on,
+            command=self.render_map_preview
+        ).grid(row=0, column=0, columnspan=4, sticky="w")
+
+        # Palette actions (tidy row)
+        crest_actions = ttk.Frame(crestf)
+        crest_actions.grid(row=1, column=0, columnspan=5, sticky="ew", pady=(6, 0))
+        ttk.Button(crest_actions, text="Edit…", command=self.edit_crest_palette).pack(side=tk.LEFT)
+        ttk.Button(crest_actions, text="Load…", command=self.load_crest_palette).pack(side=tk.LEFT, padx=(8, 0))
+        ttk.Button(crest_actions, text="Save…", command=self.save_crest_palette).pack(side=tk.LEFT, padx=(8, 0))
+        ttk.Button(crest_actions, text="Extract palette from screenshot…", command=self.extract_crest_palette_from_screenshot).pack(side=tk.LEFT, padx=(8, 0))
+
+        # Crest image actions (tidy row)
+        crest_io = ttk.Frame(crestf)
+        crest_io.grid(row=2, column=0, columnspan=5, sticky="ew", pady=(6, 0))
+        ttk.Button(crest_io, text="Export crest PNG…", command=self.export_current_crest_png).pack(side=tk.LEFT)
+        ttk.Button(crest_io, text="Import crest PNG…", command=self.import_current_crest_png).pack(side=tk.LEFT, padx=(8, 0))
+        ttk.Button(crest_io, text="Import AI crest…", command=self.import_ai_crest_image).pack(side=tk.LEFT, padx=(8, 0))
+
+        # AI import options
+        if not hasattr(self, "ai_bg_tol_var"):
+            self.ai_bg_tol_var = tk.IntVar(value=30)    # default tolerance
+        ttk.Label(crestf, text="BG tolerance:").grid(row=3, column=1, sticky="e", padx=(8, 0), pady=(6, 0))
+        self.ai_bg_tol_spin = ttk.Spinbox(crestf, from_=0, to=100, textvariable=self.ai_bg_tol_var, width=6)
+        self.ai_bg_tol_spin.grid(row=3, column=2, sticky="w", padx=(8, 0), pady=(6, 0))
+
+        if not hasattr(self, "ai_bg_colour_var"):
+            self.ai_bg_colour_var = tk.StringVar(value="None")
+
+        ttk.Label(crestf, text="Background:").grid(row=4, column=1, sticky="e", padx=(8, 0), pady=(6, 0))
+        self.ai_bg_colour_combo = ttk.Combobox(
+            crestf,
+            textvariable=self.ai_bg_colour_var,
+            values=[name for name, _idx in CREST_BG_OPTIONS],
+            state="readonly",
+            width=18,
+        )
+        self.ai_bg_colour_combo.grid(row=4, column=2, sticky="w", padx=(8, 0), pady=(6, 0))
+
+        if not hasattr(self, "ai_layout_mode_var"):
+            self.ai_layout_mode_var = tk.StringVar(value="Auto")
+
+        ttk.Label(crestf, text="Layout:").grid(row=5, column=1, sticky="e", padx=(8, 0), pady=(2, 0))
+        self.ai_layout_mode_combo = ttk.Combobox(
+            crestf,
+            textvariable=self.ai_layout_mode_var,
+            values=CREST_LAYOUT_OPTIONS,
+            state="readonly",
+            width=18,
+        )
+        self.ai_layout_mode_combo.grid(row=5, column=2, sticky="w", padx=(8, 0), pady=(2, 0))
+
+
+
+        # Step 3: Simplify colours (posterize/quantize BEFORE resize) for AI imports
+        if not hasattr(self, "ai_simplify_colours_var"):
+            self.ai_simplify_colours_var = tk.BooleanVar(value=False)
+        if not hasattr(self, "ai_simplify_n_var"):
+            self.ai_simplify_n_var = tk.IntVar(value=12)
+
+        ttk.Checkbutton(
+            crestf,
+            text="Simplify colours (pre-quantize, no dither)",
+            variable=self.ai_simplify_colours_var
+        ).grid(row=6, column=0, columnspan=3, sticky="w", pady=(8, 0))
+
+        ttk.Label(crestf, text="Colours:").grid(row=7, column=1, sticky="e", padx=(8, 0), pady=(2, 0))
+        self.ai_simplify_n_combo = ttk.Combobox(
+            crestf,
+            textvariable=self.ai_simplify_n_var,
+            values=[4, 6, 8, 12, 16, 24],
+            state="readonly",
+            width=18,
+        )
+        self.ai_simplify_n_combo.grid(row=7, column=2, sticky="w", padx=(8, 0), pady=(2, 0))
+
+        # Step 4: Remove tiny details / speckle clean-up (post-resize) for AI imports
+        # This is a conservative despeckle that targets isolated 1px noise after quantize+resize.
+        if not hasattr(self, "ai_despeckle_var"):
+            self.ai_despeckle_var = tk.BooleanVar(value=False)
+        if not hasattr(self, "ai_despeckle_strength_var"):
+            self.ai_despeckle_strength_var = tk.StringVar(value="Low")
+
+        ttk.Checkbutton(
+            crestf,
+            text="Clean small speckles (post-resize)",
+            variable=self.ai_despeckle_var
+        ).grid(row=8, column=0, columnspan=3, sticky="w", pady=(8, 0))
+
+        ttk.Label(crestf, text="Strength:").grid(row=9, column=1, sticky="e", padx=(8, 0), pady=(2, 0))
+        self.ai_despeckle_strength_combo = ttk.Combobox(
+            crestf,
+            textvariable=self.ai_despeckle_strength_var,
+            values=["Low", "Medium", "High"],
+            state="readonly",
+            width=18,
+        )
+        self.ai_despeckle_strength_combo.grid(row=9, column=2, sticky="w", padx=(8, 0), pady=(2, 0))
+
+
+        def _update_ai_bg_controls(*_):
+            # Option A: background replacement controlled by dropdown ("None" = no replacement)
+            try:
+                sel = str(self.ai_bg_colour_var.get())
+            except Exception:
+                sel = "None"
+            enabled = (sel != "None")
+            tol_state = "normal" if enabled else "disabled"
+            try:
+                self.ai_bg_tol_spin.configure(state=tol_state)
+            except Exception:
+                pass
+
+        try:
+            self.ai_bg_colour_var.trace_add("write", _update_ai_bg_controls)
+        except Exception:
+            # older tkinter
+            self.ai_bg_colour_var.trace("w", _update_ai_bg_controls)
+        _update_ai_bg_controls()
+
+        ttk.Button(crestf, text="Save…", command=self.save_crest_palette).grid(row=2, column=4, sticky="e", padx=(8, 0), pady=(6, 0))
+
+        ttk.Checkbutton(crestf, text="Force master indices on import", variable=self.crest_force_master_on_import).grid(row=3, column=0, columnspan=3, sticky="w", pady=(6, 0))
+
+
+        ttk.Label(left, textvariable=self.map_info, wraplength=320, justify="left").grid(row=2, column=0, sticky="w", pady=(0, 8))
+
+        form = ttk.LabelFrame(left, text="Decode settings", padding=8)
+        form.grid(row=3, column=0, sticky="ew")
+        form.columnconfigure(1, weight=1)
+
+        def _row(r, label, var):
+            ttk.Label(form, text=label).grid(row=r, column=0, sticky="w", padx=(0, 8), pady=2)
+            ttk.Entry(form, textvariable=var, width=10).grid(row=r, column=1, sticky="w", pady=2)
+
+        _row(0, "Width", self.map_w)
+        _row(1, "Height", self.map_h)
+        _row(2, "Skip bytes", self.map_skip)
+        _row(3, "Stride (0=width)", self.map_stride)
+
+        act = ttk.Frame(left)
+        act.grid(row=4, column=0, sticky="ew", pady=(8, 0))
+        ttk.Checkbutton(act, text="Auto-apply guess on open", variable=self.map_auto_apply).pack(side=tk.LEFT)
+        ttk.Button(act, text="Preview changes", command=self.preview_map_changes).pack(side=tk.LEFT, padx=(8, 0))
+        ttk.Button(act, text="Revert changes", command=self.revert_map_changes).pack(side=tk.LEFT, padx=(8, 0))
+
+
+        tiles = ttk.LabelFrame(left, text="Tileset mode", padding=8)
+        tiles.grid(row=5, column=0, sticky="ew", pady=(10, 0))
+        tiles.columnconfigure(1, weight=1)
+
+        ttk.Checkbutton(
+            tiles,
+            text="Treat file as sequential tiles",
+            variable=self.map_tileset_mode,
+            command=self._update_tileset_limits
+        ).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 6))
+
+        ttk.Label(tiles, text="Tile W").grid(row=1, column=0, sticky="w")
+        ttk.Entry(tiles, textvariable=self.map_tile_w, width=6).grid(row=1, column=1, sticky="w", padx=(6, 12))
+        ttk.Label(tiles, text="Tile H").grid(row=1, column=2, sticky="w")
+        ttk.Entry(tiles, textvariable=self.map_tile_h, width=6).grid(row=1, column=3, sticky="w", padx=(6, 0))
+
+        ttk.Label(tiles, text="Record stride").grid(row=2, column=0, sticky="w", pady=(6, 0))
+        ttk.Entry(tiles, textvariable=self.map_record_stride, width=8).grid(row=2, column=1, sticky="w", padx=(6, 12), pady=(6, 0))
+        ttk.Label(tiles, text="Record header").grid(row=2, column=2, sticky="w", pady=(6, 0))
+        ttk.Entry(tiles, textvariable=self.map_record_header, width=8).grid(row=2, column=3, sticky="w", padx=(6, 0), pady=(6, 0))
+
+
+        ttk.Label(tiles, text="Tile index").grid(row=3, column=0, sticky="w", pady=(6, 0))
+        self.map_tile_spin = tk.Spinbox(
+            tiles, from_=0, to=0, width=8,
+            textvariable=self.map_tile_index,
+            command=self.render_map_preview
+        )
+        self.map_tile_spin.grid(row=3, column=1, sticky="w", padx=(6, 12), pady=(6, 0))
+        ttk.Button(tiles, text="Prev", command=lambda: self._step_tile(-1)).grid(row=3, column=2, sticky="w", pady=(6, 0))
+        ttk.Button(tiles, text="Next", command=lambda: self._step_tile(1)).grid(row=3, column=3, sticky="w", pady=(6, 0))
+
+        ttk.Label(tiles, textvariable=self.map_tiles_info).grid(row=4, column=0, columnspan=4, sticky="w", pady=(6, 0))
+
+
+        guessbox = ttk.LabelFrame(left, text="Auto-guess sizes", padding=8)
+        guessbox.grid(row=6, column=0, sticky="ew", pady=(10, 0))
+        guessbox.columnconfigure(0, weight=1)
+        self.map_guess_combo = ttk.Combobox(guessbox, state="readonly", textvariable=self.map_guess_var, values=[])
+        self.map_guess_combo.grid(row=0, column=0, sticky="ew")
+        ttk.Button(guessbox, text="Use selected guess", command=self.apply_selected_map_guess).grid(row=0, column=1, padx=(8, 0))
+
+        right = ttk.Frame(f)
+        right.grid(row=0, column=1, sticky="nsew")
+        right.rowconfigure(0, weight=1)
+        right.rowconfigure(1, weight=1)
+        right.columnconfigure(0, weight=1)
+
+        after_box = ttk.LabelFrame(right, text="After (current)")
+        after_box.grid(row=0, column=0, sticky="nsew", padx=4, pady=(4, 2))
+        after_box.rowconfigure(0, weight=1)
+        after_box.columnconfigure(0, weight=1)
+        self.map_preview_label = ttk.Label(after_box, text="(preview)", anchor="center")
+        self.map_preview_label.grid(row=0, column=0, sticky="nsew")
+
+        before_box = ttk.LabelFrame(right, text="Before (from file)")
+        before_box.grid(row=1, column=0, sticky="nsew", padx=4, pady=(2, 4))
+        before_box.rowconfigure(0, weight=1)
+        before_box.columnconfigure(0, weight=1)
+        self.map_before_label = ttk.Label(before_box, text="(before)", anchor="center")
+        self.map_before_label.grid(row=0, column=0, sticky="nsew")
+
+    def open_map_file(self):
+        p = filedialog.askopenfilename(
+            title="Open .MAP / .CHR file",
+            filetypes=[("TM image files", "*.MAP;*.map;*.CHR;*.chr;*.DAT;*.dat"), ("All files", "*.*")]
+        )
+        if not p:
+            return
+        self.map_path = Path(p)
+        self.map_bytes = self.map_path.read_bytes()
+        # Keep a pristine copy for "Before" preview.
+        self.map_bytes_original = bytes(self.map_bytes)
+        n = len(self.map_bytes)
+
+        self.map_info.set(f"Loaded: {self.map_path.name} ({n} bytes)")
+
+        guesses = self._guess_map_sizes(n)
+        vals = [f"skip={sk}  {w}x{h}  (pixels={w*h})" for (sk, w, h) in guesses]
+        self.map_guess_combo["values"] = vals
+        if vals:
+            self.map_guess_combo.current(0)
+            self.map_guess_var.set(vals[0])
+
+        if self.map_auto_apply.get() and guesses:
+            sk, w, h = guesses[0]
+            self.map_skip.set(str(sk))
+            self.map_w.set(str(w))
+            self.map_h.set(str(h))
+            self.map_stride.set("0")
+            self.render_map_preview()
+            self.render_map_before_preview()
+
+        self._update_tileset_limits()
+
+
+    def save_map_as(self):
+        """Save the currently loaded .MAP/.CHR bytes to disk."""
+        from tkinter import filedialog
+        if not getattr(self, "map_bytes", None):
+            messagebox.showinfo("Nothing to save", "No image file is loaded.")
+            return
+        suggested = "output.map"
+        if getattr(self, "map_path", None):
+            suggested = self.map_path.name
+        p = filedialog.asksaveasfilename(
+            title="Save image file as",
+            initialfile=suggested,
+            defaultextension=".map",
+            filetypes=[("TM image files", "*.MAP;*.map;*.CHR;*.chr;*.DAT;*.dat"), ("All files", "*.*")]
+        )
+        if not p:
+            return
+        try:
+            Path(p).write_bytes(bytes(self.map_bytes))
+            messagebox.showinfo("Saved", f"Saved {len(self.map_bytes)} bytes to:\n{p}")
+        except Exception as e:
+            messagebox.showerror("Save failed", str(e))
+
+    def _update_tileset_limits(self):
+        """Recompute tileset count and update spinbox bounds."""
+        if not hasattr(self, "map_tile_spin"):
+            return
+        if not self.map_bytes:
+            self.map_tiles_info.set("Tileset: off")
+            try:
+                self.map_tile_spin.config(from_=0, to=0)
+            except Exception:
+                pass
+            return
+
+        try:
+            base_skip = int(self.map_skip.get() or 0)
+        except Exception:
+            base_skip = 0
+
+        try:
+            tw = int(self.map_tile_w.get() or 0)
+            th = int(self.map_tile_h.get() or 0)
+        except Exception:
+            tw = th = 0
+
+        if not self.map_tileset_mode.get():
+            self.map_tiles_info.set("Tileset: off")
+            try:
+                self.map_tile_spin.config(from_=0, to=0)
+            except Exception:
+                pass
+            return
+
+        if tw <= 0 or th <= 0:
+            self.map_tiles_info.set("Tileset: invalid tile size")
+            try:
+                self.map_tile_spin.config(from_=0, to=0)
+            except Exception:
+                pass
+            return
+
+        tile_bytes = tw * th
+        usable = max(0, len(self.map_bytes) - max(0, base_skip))
+        total = usable // tile_bytes if tile_bytes else 0
+        total = max(0, total)
+
+        try:
+            self.map_tile_spin.config(from_=0, to=max(0, total - 1))
+        except Exception:
+            pass
+
+        # Clamp current tile index
+        try:
+            idx = int(self.map_tile_index.get() or 0)
+        except Exception:
+            idx = 0
+        if total <= 0:
+            idx = 0
+        else:
+            idx = max(0, min(idx, total - 1))
+        self.map_tile_index.set(str(idx))
+
+        self.map_tiles_info.set(f"Tileset: {total} tiles (tile={tw}x{th}, bytes/tile={tile_bytes}, base skip={base_skip})")
+
+    def _step_tile(self, delta: int):
+        try:
+            idx = int(self.map_tile_index.get() or 0)
+        except Exception:
+            idx = 0
+        try:
+            maxv = int(self.map_tile_spin.cget("to"))
+        except Exception:
+            maxv = idx
+        idx = max(0, min(idx + delta, maxv))
+        self.map_tile_index.set(str(idx))
+        self.render_map_preview()
+
+
+    def load_map_palette(self):
+        p = filedialog.askopenfilename(
+            title="Load palette (.pal / .gpl / .json)",
+            filetypes=[("Palette files", "*.pal;*.gpl;*.json"), ("All files", "*.*")]
+        )
+        if not p:
+            return
+        self.map_palette = self._load_palette_any(Path(p))
+        if self.map_palette_vga6.get():
+            self.map_palette = self._palette_quantize_vga6(self.map_palette)
+        self.map_info.set((self.map_info.get() or "") + f"\nPalette: {Path(p).name}")
+        if self.map_bytes:
+            self.render_map_preview()
+
+
+    def load_flag_palette(self):
+        """Load an approximate 256-colour palette for team flags (auto-detected from local files).
+
+        This looks for team_flags_palette_256.(pal|gpl|json) next to the editor script first,
+        then falls back to the normal palette picker.
+        """
+        try:
+            here = Path(__file__).resolve().parent
+        except Exception:
+            here = Path.cwd()
+
+        candidates = [
+            here / "team_flags_palette_256.pal",
+            here / "team_flags_palette_256.gpl",
+            here / "team_flags_palette_256.json",
+        ]
+        for c in candidates:
+            if c.exists():
+                try:
+                    self.map_palette = self._load_palette_any(c)
+                    if self.map_palette_vga6.get():
+                        self.map_palette = self._palette_quantize_vga6(self.map_palette)
+                    self.map_info.set((self.map_info.get() or "") + f"\nPalette: {c.name}")
+                    if self.map_bytes:
+                        self.render_map_preview()
+                    return
+                except Exception as e:
+                    messagebox.showerror("Palette", f"Failed to load {c.name}: {e}")
+                    return
+
+        # fallback
+        self.load_map_palette()
+
+    def apply_map_preset(self, kind):
+        """Convenience presets for common .map layouts."""
+        kind = (kind or "").strip().lower()
+        self.map_preset_kind = kind
+
+        if kind == "flags32":
+            self.map_w.set("32"); self.map_h.set("32")
+            self.map_stride.set("0")
+            self.map_tileset_mode.set(True)
+            self.map_tile_w.set("32"); self.map_tile_h.set("32")
+            self.map_record_stride.set("")
+            self.map_record_header.set("")
+            self.map_tile_index.set("0")
+
+        elif kind == "flags48":
+            self.map_w.set("48"); self.map_h.set("48")
+            self.map_stride.set("0")
+            self.map_tileset_mode.set(True)
+            self.map_tile_w.set("48"); self.map_tile_h.set("48")
+            self.map_record_stride.set("")
+            self.map_record_header.set("")
+            self.map_tile_index.set("0")
+
+        elif kind == "tiles16":
+            self.map_w.set("16"); self.map_h.set("16")
+            self.map_stride.set("0")
+            self.map_tileset_mode.set(True)
+            self.map_tile_w.set("16"); self.map_tile_h.set("16")
+            self.map_record_stride.set("")
+            self.map_record_header.set("")
+            self.map_tile_index.set("0")
+
+        elif kind == "bitmap":
+            self.map_tileset_mode.set(False)
+            self.map_w.set("96"); self.map_h.set("115")
+            self.map_stride.set("0")
+            self.map_tile_index.set("0")
+
+        elif kind == "crests78x64":
+            # ICONS.CHR / Crests: treat as sequential 78×64 tiles for preview.
+            # (Each crest is 78*64 = 4992 bytes of indexed pixels. Some ICONS.CHR builds
+            #  include per-record headers/trailers; those are ignored here by using
+            #  sequential tiles + manual tile index stepping.)
+            self.map_tileset_mode.set(True)
+            self.map_w.set("78"); self.map_h.set("64")
+            self.map_skip.set("0")
+            self.map_stride.set("0")
+            self.map_tile_w.set("78"); self.map_tile_h.set("64")
+            # ICONS.CHR crest records are 0x141A (5146) bytes with a 4-byte header before 4992 pixel bytes.
+            self.map_record_stride.set("5146")
+            self.map_record_header.set("4")
+            self.map_tile_index.set("0")
+
+            # Defaults when entering Crests mode
+            # 1) Turn on crest palette override by default
+            try:
+                self.crest_palette_on.set(True)
+            except Exception:
+                pass
+
+            # 2) Ensure tileset mode is ON and refresh its derived UI state
+            try:
+                self.map_tileset_mode.set(True)
+                self._update_tileset_limits()  # updates 'Tileset: ...' and spinbox bounds
+            except Exception:
+                pass
+
+            # 3) Auto-load master crest palette when entering Crests mode (if MasterPalette.json is present)
+            self._autoload_master_palette_for_crests()
+
+        # Refresh preview if we have data
+        if getattr(self, "map_bytes", None):
+            self.render_map_preview()
+    # --- Crest palette helpers ------------------------------------------------
+    def _with_crest_palette(self, base_palette):
+        """Return a copy of base_palette with indices 0..63 overridden by self.crest_palette_64."""
+        pal = list(base_palette) if base_palette else list(self._palette256())
+        # ensure length 256
+        if len(pal) < 256:
+            pal += [(0, 0, 0)] * (256 - len(pal))
+        c64 = list(getattr(self, "crest_palette_64", None) or CREST_TEMPLATE_64)
+        if len(c64) < 64:
+            c64 += [(0, 0, 0)] * (64 - len(c64))
+        pal[:64] = c64[:64]
+        return pal
+
+    def apply_crest_preset(self):
+        name = (self.crest_palette_name.get() or "Template")
+        if name not in CREST_PRESETS_16:
+            name = "Template"
+        p16 = CREST_PRESETS_16.get(name) or CREST_PRESETS_16["Template"]
+        # Apply the preset into indices 0..63 only; keep 16..63 as-is.
+        c64 = list(getattr(self, "crest_palette_64", None) or CREST_TEMPLATE_64)
+        if len(c64) < 64:
+            c64 += [(0, 0, 0)] * (64 - len(c64))
+        p16 = list(p16)
+        if len(p16) < 16:
+            p16 += [(0, 0, 0)] * (16 - len(p16))
+        c64[:16] = p16[:16]
+        self.crest_palette_64 = c64
+        self.render_map_preview()
+
+
+    def edit_crest_palette(self):
+        """Edit the 64-colour crest palette (indices 0..63)."""
+        win = tk.Toplevel(self.root)
+        win.title("Edit crest palette (0–63)")
+        win.transient(self.root)
+        win.grab_set()
+
+        cols = list(getattr(self, "crest_palette_64", None) or CREST_TEMPLATE_64)
+        if len(cols) < 64:
+            cols += [(0, 0, 0)] * (64 - len(cols))
+
+        def rgb_to_hex(c):
+            r, g, b = c
+            return f"#{r:02x}{g:02x}{b:02x}"
+
+        top = ttk.Frame(win)
+        top.pack(fill="x", padx=10, pady=10)
+
+        info = ttk.Label(
+            top,
+            text=("Index 0 is typically treated as transparent in-game.\n"
+                  "You can edit all 64 entries; PNG export/import will use this palette."),
+            justify="left"
+        )
+        info.pack(anchor="w")
+
+        grid = ttk.Frame(win)
+        grid.pack(padx=10, pady=(0, 10))
+
+        buttons = []
+        for i in range(64):
+            btn = tk.Button(
+                grid,
+                width=4,
+                relief="solid",
+                borderwidth=1,
+                background=rgb_to_hex(cols[i]),
+                command=lambda ii=i: pick(ii)
+            )
+            r = i // 8
+            c = i % 8
+            btn.grid(row=r, column=c, padx=2, pady=2, sticky="nsew")
+            if i == 0:
+                btn.configure(text="0")
+            buttons.append(btn)
+
+        def refresh():
+            for i, btn in enumerate(buttons):
+                btn.configure(background=rgb_to_hex(cols[i]))
+            self.crest_palette_64 = list(cols)
+            if getattr(self, "map_bytes", None):
+                self.render_map_preview()
+
+        def pick(i):
+            from tkinter import colorchooser
+            initial = rgb_to_hex(cols[i])
+            c = colorchooser.askcolor(color=initial, parent=win, title=f"Pick colour {i}")
+            if c and c[0]:
+                r, g, b = [int(max(0, min(255, v))) for v in c[0]]
+                cols[i] = (r, g, b)
+                refresh()
+
+        btns = ttk.Frame(win)
+        btns.pack(fill="x", padx=10, pady=(0, 10))
+
+        def reset_from_preview():
+            # Reset from current effective preview palette (first 64 entries).
+            pal = self._effective_preview_palette_256()
+            base = list(pal[:64]) if pal else list(CREST_TEMPLATE_64)
+            if len(base) < 64:
+                base += [(0, 0, 0)] * (64 - len(base))
+            cols[:] = base[:64]
+            refresh()
+
+        ttk.Button(btns, text="Reset from current preview palette", command=reset_from_preview).pack(side="left")
+        ttk.Button(btns, text="Close", command=win.destroy).pack(side="right")
+
+        refresh()
+
+
+    def _autoload_master_palette_for_crests(self):
+        """
+        Attempt to load MasterPalette.json (64-colour crest palette) automatically when switching
+        to Crests 78×64 mode. This is non-fatal: if the file isn't found or can't be read,
+        we keep the existing crest palette.
+        """
+        try:
+            # Prefer a MasterPalette.json next to the script; fall back to CWD.
+            here = Path(__file__).resolve().parent
+            candidates = [
+                here / "MasterPalette.json",
+                here / "masterpalette.json",
+                Path.cwd() / "MasterPalette.json",
+                Path.cwd() / "masterpalette.json",
+            ]
+            # Also check next to loaded TEAM*.DAT and ICONS.CHR (common install layout)
+            try:
+                if getattr(self, "team_path", None):
+                    td = Path(self.team_path).resolve().parent
+                    candidates += [td / "MasterPalette.json", td / "masterpalette.json"]
+                if getattr(self, "icons_path", None):
+                    idd = Path(self.icons_path).resolve().parent
+                    candidates += [idd / "MasterPalette.json", idd / "masterpalette.json"]
+            except Exception:
+                pass
+            path = next((p for p in candidates if p.exists()), None)
+            if not path:
+                try:
+                    self.status_var.set("MasterPalette.json not found (using current crest palette)")
+                except Exception:
+                    pass
+                return False
+
+            import json as _json
+            data = _json.loads(path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(data, dict) and "colors" in data:
+                data = data["colors"]
+            if not isinstance(data, (list, tuple)):
+                return False
+
+            cols = []
+            for c in data[:64]:
+                if (isinstance(c, (list, tuple)) and len(c) >= 3):
+                    r, g, b = int(c[0]), int(c[1]), int(c[2])
+                    cols.append((max(0, min(255, r)), max(0, min(255, g)), max(0, min(255, b))))
+            if len(cols) < 64:
+                cols += [(0, 0, 0)] * (64 - len(cols))
+
+            self.crest_palette_64 = cols[:64]
+            try:
+                self.status_var.set("Loaded master palette: " + str(path.name))
+            except Exception:
+                pass
+
+            # Update preview if we're currently in crest mode and have data
+            if getattr(self, "map_preset_kind", "") == "crests78x64" and getattr(self, "map_bytes", None):
+                try:
+                    self.render_map_preview()
+                except Exception:
+                    pass
+            return True
+        except Exception:
+            return False
+
+    def load_crest_palette(self):
+        from tkinter import filedialog
+        p = filedialog.askopenfilename(
+            title="Load crest palette (JSON or PAL)",
+            filetypes=[("Palette files", "*.json *.pal *.gpl"), ("All files", "*.*")]
+        )
+        if not p:
+            return
+        try:
+            path = Path(p)
+            if path.suffix.lower() == ".json":
+                import json
+                data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+                # accept either {"colors":[[r,g,b]...]} or direct list
+                if isinstance(data, dict) and "colors" in data:
+                    data = data["colors"]
+                cols = []
+                for row in data:
+                    if isinstance(row, (list, tuple)) and len(row) >= 3:
+                        cols.append((int(row[0]), int(row[1]), int(row[2])))
+                if not cols:
+                    raise ValueError("No colours found in JSON.")
+                cols = cols[:64]
+                if len(cols) < 64:
+                    cols += [(0,0,0)] * (64 - len(cols))
+                self.crest_palette_64 = cols
+                self.crest_palette_name.set("Custom")
+            else:
+                # basic .pal: 768 bytes (256*3) or text-like; we use first 64 entries if possible
+                raw = path.read_bytes()
+                cols = []
+                if len(raw) >= 64*3:
+                    # try binary first
+                    for i in range(64):
+                        cols.append((raw[i*3], raw[i*3+1], raw[i*3+2]))
+                if not cols:
+                    raise ValueError("Unsupported palette format (expected binary .pal or JSON).")
+                self.crest_palette_64 = cols
+                self.crest_palette_name.set("Custom")
+        except Exception as e:
+            messagebox.showerror("Crest palette", f"Failed to load palette:\n{e}")
+            return
+        if getattr(self, "map_bytes", None):
+            self.render_map_preview()
+
+    def save_crest_palette(self):
+        from tkinter import filedialog
+        p = filedialog.asksaveasfilename(
+            title="Save crest palette",
+            defaultextension=".json",
+            filetypes=[("JSON", "*.json"), ("Binary PAL", "*.pal")]
+        )
+        if not p:
+            return
+        try:
+            path = Path(p)
+            cols = list(getattr(self, "crest_palette_64", None) or CREST_TEMPLATE_64)
+            if len(cols) < 16:
+                cols += [(0,0,0)] * (16 - len(cols))
+            if path.suffix.lower() == ".pal":
+                # write 64*3 bytes (RGB) binary
+                b = bytearray()
+                for r,g,bv in cols[:64]:
+                    b += bytes([r & 0xFF, g & 0xFF, bv & 0xFF])
+                path.write_bytes(bytes(b))
+            else:
+                import json
+                data = {"name": (self.crest_palette_name.get() or "Custom"), "colors": [[r,g,b] for r,g,b in cols[:64]]}
+                path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        except Exception as e:
+            messagebox.showerror("Crest palette", f"Failed to save palette:\n{e}")
+            return
+
+
+    # --- Crest PNG import/export --------------------------------------------
+
+    def extract_crest_palette_from_screenshot(self):
+        """Derive a 64-colour crest palette from a user-cropped screenshot region.
+
+        Important: this uses the *currently selected crest tile's indexed pixels* to map screenshot RGBs
+        back onto indices 0..63. This avoids 'random' palette ordering from generic quantization.
+        """
+        from tkinter import filedialog, messagebox
+        if not getattr(self, "map_bytes", None):
+            messagebox.showinfo("Extract palette", "Open ICONS.CHR (or a crest tileset) first.")
+            return
+        if getattr(self, "map_preset_kind", "") != "crests78x64":
+            messagebox.showinfo("Extract palette", "Select the Crests preset first.")
+            return
+
+        try:
+            from PIL import Image
+        except Exception:
+            messagebox.showerror(
+                "Pillow required",
+                "Screenshot palette extraction requires Pillow.\n\nInstall with:\n  pip install pillow"
+            )
+            return
+
+        path = filedialog.askopenfilename(
+            title="Select screenshot",
+            filetypes=[("Images", "*.png *.bmp *.jpg *.jpeg")]
+        )
+        if not path:
+            return
+
+        try:
+            img = Image.open(path).convert("RGB")
+        except Exception as e:
+            messagebox.showerror("Open failed", f"Could not open image:\n{e}")
+            return
+
+        crop = self._screenshot_crop_dialog(img)
+        if crop is None:
+            return
+
+        # --- Get the currently selected crest's indexed pixels (w*h bytes) ---
+        try:
+            tw = int(self.map_tile_w.get() or 0)
+            th = int(self.map_tile_h.get() or 0)
+            tidx = int(self.map_tile_index.get() or 0)
+            base_skip = int(self.map_skip.get() or 0)
+            rec_stride = int(self.map_record_stride.get() or 0)
+            rec_header = int(self.map_record_header.get() or 0)
+        except Exception:
+            messagebox.showerror("Extract palette", "Crest preset parameters are invalid.")
+            return
+
+        if tw <= 0 or th <= 0:
+            messagebox.showerror("Extract palette", "Tile W/Tile H must be > 0.")
+            return
+        tile_bytes = tw * th
+        if rec_stride <= 0:
+            rec_stride = tile_bytes
+        if rec_header < 0:
+            rec_header = 0
+
+        skip = base_skip + (tidx * rec_stride) + rec_header
+        if skip < 0 or (skip + tile_bytes) > len(self.map_bytes):
+            messagebox.showerror("Extract palette", "Selected crest tile is out of range in the file.")
+            return
+
+        idx_pixels = self.map_bytes[skip:skip + tile_bytes]
+
+        # --- Normalize the crop to exactly w*h so we can map (x,y) -> index ---
+        try:
+            crop2 = crop.resize((tw, th), resample=Image.NEAREST)
+        except Exception:
+            crop2 = crop.resize((tw, th))
+
+        rgb = crop2.load()
+
+        # Current 64 palette as fallback for unused indices
+        current = list(getattr(self, "crest_palette_64", None) or CREST_TEMPLATE_64)
+        if len(current) < 64:
+            current += [(0, 0, 0)] * (64 - len(current))
+
+        # Accumulate per-index RGB from the screenshot where that index appears in the crest pixels
+        sums = [(0, 0, 0, 0) for _ in range(64)]  # r,g,b,count
+        # Iterate once; idx_pixels is row-major tw*th
+        for y in range(th):
+            row_off = y * tw
+            for x in range(tw):
+                idx = idx_pixels[row_off + x]
+                if idx >= 64:
+                    continue
+                r, g, b = rgb[x, y]
+                sr, sg, sb, c = sums[idx]
+                sums[idx] = (sr + int(r), sg + int(g), sb + int(b), c + 1)
+
+        newpal = list(current)
+        for i in range(64):
+            sr, sg, sb, c = sums[i]
+            if c > 0:
+                newpal[i] = (sr // c, sg // c, sb // c)
+
+        # Apply
+        self.crest_palette_64 = newpal
+        self.crest_palette_on.set(True)
+        try:
+            self._refresh_crest_palette_ui()
+        except Exception:
+            pass
+        try:
+            self.render_map_preview()
+        except Exception:
+            pass
+
+    def _screenshot_crop_dialog(self, pil_image):
+        """Manual rectangle crop UI. Returns a PIL Image crop or None."""
+        import tkinter as tk
+        from tkinter import messagebox
+        try:
+            from PIL import ImageTk
+        except Exception:
+            messagebox.showerror(
+                "Pillow required",
+                "Screenshot palette extraction requires Pillow (ImageTk).\n\n"
+                "Install with:\n  pip install pillow"
+            )
+            return None
+
+        top = tk.Toplevel(self.root)
+        top.title("Select crest area")
+        top.transient(self.root)
+        top.grab_set()
+
+        # Fit image to a reasonable size for selection
+        max_w, max_h = 900, 650
+        w, h = pil_image.size
+        scale = min(max_w / max(w, 1), max_h / max(h, 1), 1.0)
+        disp = pil_image
+        if scale < 1.0:
+            disp = pil_image.resize((int(w * scale), int(h * scale)))
+
+        tk_img = ImageTk.PhotoImage(disp)
+        canvas = tk.Canvas(top, width=tk_img.width(), height=tk_img.height(), highlightthickness=0)
+        canvas.grid(row=0, column=0, columnspan=3, padx=8, pady=8)
+        canvas.create_image(0, 0, image=tk_img, anchor="nw")
+
+        info = tk.Label(top, text="Drag a rectangle around the crest, then click Apply.")
+        info.grid(row=1, column=0, columnspan=3, padx=8, pady=(0, 8), sticky="w")
+
+        rect_id = None
+        start_xy = [0, 0]
+        sel = {"x0": None, "y0": None, "x1": None, "y1": None}
+
+        def on_down(e):
+            nonlocal rect_id
+            start_xy[0], start_xy[1] = e.x, e.y
+            if rect_id is not None:
+                canvas.delete(rect_id)
+            rect_id = canvas.create_rectangle(e.x, e.y, e.x, e.y, outline="#ff0")
+            sel.update(x0=e.x, y0=e.y, x1=e.x, y1=e.y)
+
+        def on_drag(e):
+            if rect_id is None:
+                return
+            canvas.coords(rect_id, start_xy[0], start_xy[1], e.x, e.y)
+            sel.update(x1=e.x, y1=e.y)
+
+        canvas.bind("<Button-1>", on_down)
+        canvas.bind("<B1-Motion>", on_drag)
+
+        result = {"crop": None}
+
+        def apply():
+            if sel["x0"] is None:
+                return
+            x0, y0, x1, y1 = sel["x0"], sel["y0"], sel["x1"], sel["y1"]
+            x0, x1 = sorted((int(x0), int(x1)))
+            y0, y1 = sorted((int(y0), int(y1)))
+            if x1 - x0 < 2 or y1 - y0 < 2:
+                messagebox.showerror("Select area", "Selection too small.")
+                return
+            # Convert back to original coords
+            if scale != 1.0:
+                x0 = int(x0 / scale)
+                x1 = int(x1 / scale)
+                y0 = int(y0 / scale)
+                y1 = int(y1 / scale)
+            try:
+                result["crop"] = pil_image.crop((x0, y0, x1, y1))
+            except Exception as e:
+                messagebox.showerror("Crop failed", str(e))
+                result["crop"] = None
+            top.destroy()
+
+        def cancel():
+            result["crop"] = None
+            top.destroy()
+
+        tk.Button(top, text="Apply", command=apply).grid(row=2, column=1, padx=8, pady=(0, 8))
+        tk.Button(top, text="Cancel", command=cancel).grid(row=2, column=2, padx=(0, 8), pady=(0, 8))
+
+        top.wait_window()
+        return result["crop"]
+
+    def _current_crest_record_bounds(self):
+        """Return (record_start, pixel_start, pixel_len) for the current crest preset.
+
+        Requires the "Crests 78×64" preset (ICONS.CHR style records).
+        """
+        if not getattr(self, "map_bytes", None):
+            raise ValueError("No image file loaded.")
+        if getattr(self, "map_preset_kind", "") != "crests78x64":
+            raise ValueError("Select the 'Crests 78×64 (ICONS)' preset first.")
+
+        try:
+            idx = int(self.map_tile_index.get() or 0)
+            rec_stride = int(self.map_record_stride.get() or 0)
+            rec_header = int(self.map_record_header.get() or 0)
+            tw = int(self.map_tile_w.get() or 0)
+            th = int(self.map_tile_h.get() or 0)
+        except Exception:
+            raise ValueError("Invalid crest preset configuration.")
+
+        if rec_stride <= 0 or tw <= 0 or th <= 0:
+            raise ValueError("Invalid crest preset configuration.")
+
+        rec_start = idx * rec_stride
+        pixel_len = tw * th
+        pixel_start = rec_start + max(0, rec_header)
+        if pixel_start + pixel_len > len(self.map_bytes):
+            raise ValueError("Crest index is out of range for this file.")
+        return rec_start, pixel_start, pixel_len
+
+
+    def _effective_preview_palette_256(self):
+        """Palette currently used for preview, as list[(r,g,b)] length 256."""
+        base = self.map_palette if getattr(self, "map_palette", None) else list(self._palette256())
+        if getattr(self, "map_palette_vga6", None) is not None and self.map_palette_vga6.get():
+            # If the palette loaded is already VGA6 decoded, this is a no-op; if it's raw DAC values,
+            # this matches the preview behaviour.
+            base = [tuple(int(max(0, min(255, c))) for c in rgb) for rgb in base]
+        if getattr(self, "map_preset_kind", "") == "crests78x64" and self.crest_palette_on.get():
+            base = self._with_crest_palette(base)
+        # Ensure exactly 256
+        if len(base) < 256:
+            base = list(base) + [(0, 0, 0)] * (256 - len(base))
+        return list(base[:256])
+
+
+    def export_current_crest_png(self):
+        """Export the currently selected crest as a paletted PNG."""
+        from tkinter import filedialog
+        try:
+            _rec_start, pixel_start, pixel_len = self._current_crest_record_bounds()
+        except Exception as e:
+            messagebox.showerror("Export crest", str(e))
+            return
+
+        try:
+            tw = int(self.map_tile_w.get() or 0)
+            th = int(self.map_tile_h.get() or 0)
+            idx = int(self.map_tile_index.get() or 0)
+        except Exception:
+            messagebox.showerror("Export crest", "Invalid crest size/index.")
+            return
+
+        p = filedialog.asksaveasfilename(
+            title="Export crest as PNG",
+            defaultextension=".png",
+            initialfile=f"crest_{idx:02d}_{tw}x{th}.png",
+            filetypes=[("PNG", "*.png")],
+        )
+        if not p:
+            return
+
+        try:
+            px = bytes(self.map_bytes[pixel_start:pixel_start + pixel_len])
+            img = Image.frombytes("P", (tw, th), px)
+            pal64 = list(getattr(self, "crest_palette_64", None) or CREST_TEMPLATE_64)
+            if len(pal64) < 64:
+                pal64 += [(0,0,0)] * (64 - len(pal64))
+            # Build a full 256-entry palette where 0..63 are crest colours.
+            pal = pal64[:64] + [(0,0,0)] * (256 - 64)
+            flat = []
+            for r, g, b in pal:
+                flat.extend([int(r) & 255, int(g) & 255, int(b) & 255])
+            img.putpalette(flat)
+            img.save(p, format="PNG")
+        except Exception as e:
+            messagebox.showerror("Export crest", f"Failed to export PNG:\n{e}")
+            return
+
+
+
+
+    def _ai_generate_crest_indices_from_rgb(self, img_rgb):
+        """Run the AI import pipeline (background/layout + master-index mapping) on an RGB PIL.Image.
+
+        NOTE: Simplify colours / Clean speckles are *post-import refinement* tools (Panel 3) and are intentionally
+        NOT applied during import at this stage of the Teams-tab Crest UI.
+        """
+        if not PIL_AVAILABLE or Image is None:
+            raise RuntimeError("Pillow required (pip install pillow)")
+
+        # Background handling for AI import (edge-connected flood + optional replacement)
+        bg_sentinel = (255, 0, 255)  # magenta (unlikely in normal crests)
+
+        # Determine selected background replacement index (None = no replacement)
+        # Panel 2 dropdown selects the *replacement* colour for detected background pixels.
+        bg_choice = None
+        try:
+            if getattr(self, "ai_bg_detect_var", None) is not None:
+                bg_choice = str(self.ai_bg_detect_var.get())
+            elif getattr(self, "ai_bg_colour_var", None) is not None:
+                bg_choice = str(self.ai_bg_colour_var.get())
+        except Exception:
+            bg_choice = None
+
+        bg_index = None
+        try:
+            if bg_choice is not None:
+                sel = str(bg_choice)
+                for lab, idx in CREST_BG_OPTIONS:
+                    if lab == sel:
+                        bg_index = None if idx is None else int(idx)
+                        break
+        except Exception:
+            pass
+        try:
+            if getattr(self, "ai_bg_colour_var", None) is not None:
+                sel = str(self.ai_bg_colour_var.get() or "").strip()
+                for name, idx in CREST_BG_OPTIONS:
+                    if name == sel:
+                        bg_index = None if idx is None else int(idx)
+                        break
+        except Exception:
+            bg_index = None
+
+        # Tolerance for background detection (used for trimming and (if selected) replacement)
+            try:
+                if hasattr(self, "_ai_bg_tol") and self._ai_bg_tol is not None:
+                    tol = int(float(self._ai_bg_tol.get()))
+                else:
+                    tol = int(self.ai_bg_tol_var.get()) if getattr(self, "ai_bg_tol_var", None) is not None else 30
+            except Exception:
+                tol = 30
+            tol = max(0, min(100, tol))
+
+        # Layout mode (Badge/Shield vs Header/Footer)
+        try:
+            layout_mode = str(self.ai_layout_var.get() or "").strip() if getattr(self, "ai_layout_var", None) is not None else "Auto"
+        except Exception:
+            layout_mode = "Auto"
+        if not layout_mode:
+            layout_mode = "Auto"
+
+        # Post-import refinement tools are deferred (Panel 3).
+        do_simplify = False
+        n_col = 12
+        do_despeckle = False
+        despeckle_strength = "Low"
+
+        # --- helpers ---
+        def _dist(a, b):
+            return abs(a[0] - b[0]) + abs(a[1] - b[1]) + abs(a[2] - b[2])
+
+        def is_bg(px, bg_rgb):
+            # Manhattan distance threshold scaled from tol (0..100)
+            thr = int(3 * tol)
+            return _dist(px, bg_rgb) <= thr
+
+        def edge_connected_mask(img, bg_rgb):
+            w, h = img.size
+            px = img.load()
+            seen = bytearray(w * h)
+            from collections import deque
+            q = deque()
+            # seed borders
+            for x in range(w):
+                if is_bg(px[x, 0], bg_rgb):
+                    q.append((x, 0)); seen[0 * w + x] = 1
+                if h > 1 and is_bg(px[x, h - 1], bg_rgb):
+                    q.append((x, h - 1)); seen[(h - 1) * w + x] = 1
+            for y in range(h):
+                if is_bg(px[0, y], bg_rgb):
+                    q.append((0, y)); seen[y * w + 0] = 1
+                if w > 1 and is_bg(px[w - 1, y], bg_rgb):
+                    q.append((w - 1, y)); seen[y * w + (w - 1)] = 1
+
+            while q:
+                x, y = q.popleft()
+                for nx, ny in ((x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)):
+                    if 0 <= nx < w and 0 <= ny < h:
+                        idx = ny * w + nx
+                        if not seen[idx] and is_bg(px[nx, ny], bg_rgb):
+                            seen[idx] = 1
+                            q.append((nx, ny))
+            return seen, w, h
+
+        # Sample corner patches to determine likely background colour
+        w0, h0 = img_rgb.size
+        patch = 6
+        px0 = img_rgb.load()
+        sample_pts = []
+        for y in range(min(patch, h0)):
+            for x in range(min(patch, w0)):
+                sample_pts.append(px0[x, y])
+                sample_pts.append(px0[w0 - 1 - x, y])
+                sample_pts.append(px0[x, h0 - 1 - y])
+                sample_pts.append(px0[w0 - 1 - x, h0 - 1 - y])
+        bg_rgb = Counter(sample_pts).most_common(1)[0][0]
+
+        # 1) Auto-trim edge-connected background margins (safe)
+        try:
+            seen, w1, h1 = edge_connected_mask(img_rgb, bg_rgb)
+            # find bounding box of NON-bg (i.e., not edge-connected)
+            minx, miny, maxx, maxy = w1, h1, -1, -1
+            for y in range(h1):
+                row = y * w1
+                for x in range(w1):
+                    if not seen[row + x]:
+                        if x < minx: minx = x
+                        if y < miny: miny = y
+                        if x > maxx: maxx = x
+                        if y > maxy: maxy = y
+            if maxx >= 0 and maxy >= 0:
+                # Only crop if it actually reduces size
+                if (maxx - minx + 1) < w1 or (maxy - miny + 1) < h1:
+                    img_rgb = img_rgb.crop((minx, miny, maxx + 1, maxy + 1))
+        except Exception:
+            pass
+
+        # 2) If background replacement selected, tag edge-connected bg pixels with sentinel
+        if bg_index is not None:
+            try:
+                w1, h1 = img_rgb.size
+                # re-sample bg after crop for stability
+                px = img_rgb.load()
+                sample_pts = []
+                for y in range(min(patch, h1)):
+                    for x in range(min(patch, w1)):
+                        sample_pts.append(px[x, y])
+                        sample_pts.append(px[w1 - 1 - x, y])
+                        sample_pts.append(px[x, h1 - 1 - y])
+                        sample_pts.append(px[w1 - 1 - x, h1 - 1 - y])
+                bg_rgb = Counter(sample_pts).most_common(1)[0][0]
+
+                seen, w1, h1 = edge_connected_mask(img_rgb, bg_rgb)
+                img_rgb = img_rgb.copy()
+                px2 = img_rgb.load()
+                for y in range(h1):
+                    row = y * w1
+                    for x in range(w1):
+                        if seen[row + x]:
+                            px2[x, y] = bg_sentinel
+            except Exception:
+                pass
+
+        # Step 3 (deferred): simplify colours
+
+        tw, th = 78, 64
+        w, h = img_rgb.size
+        # Resize to fit within target without cropping
+        if layout_mode == "Header/Footer":
+            scale = (th / h) if h else 1.0
+            if int(round(w * scale)) > tw:
+                scale = (tw / w) if w else 1.0
+        else:
+            scale = min(tw / w, th / h) if (w and h) else 1.0
+        new_w = max(1, int(round(w * scale)))
+        new_h = max(1, int(round(h * scale)))
+        img_resized = img_rgb.resize((new_w, new_h), resample=Image.NEAREST)
+
+        # Pad/canvas to 78x64
+        # Choose pad colour: if bg override selected use that master colour else use corner
+        master = getattr(self, "crest_palette_64", None) or [(0, 0, 0)] * 64
+        master = list(master[:64]) + [(0, 0, 0)] * (64 - len(master[:64]))
+        if bg_index is not None and 0 <= int(bg_index) < 64:
+            pad_rgb = master[int(bg_index)]
+        else:
+            pad_rgb = img_resized.getpixel((0, 0))
+
+        canvas = Image.new("RGB", (tw, th), pad_rgb)
+        x_off = (tw - new_w) // 2
+        y_off = (th - new_h) // 2
+        canvas.paste(img_resized, (x_off, y_off))
+
+        # Map RGB -> nearest master index (avoid 63 unless exact)
+        exact_map = {rgb: i for i, rgb in enumerate(master[:64])}
+
+        def nearest_master_index(rgb):
+            if rgb in exact_map:
+                return exact_map[rgb]
+            # Avoid 63 unless it's the best by a lot (but we generally don't want it)
+            best_i, best_d = 0, 10**9
+            for i in range(64):
+                d = _dist(rgb, master[i])
+                if d < best_d:
+                    best_d = d
+                    best_i = i
+            if best_i == 63:
+                # choose next best
+                best2_i, best2_d = 0, 10**9
+                for i in range(63):
+                    d = _dist(rgb, master[i])
+                    if d < best2_d:
+                        best2_d = d
+                        best2_i = i
+                best_i = best2_i
+            return best_i
+
+        px = canvas.load()
+        indices = bytearray(tw * th)
+        for y in range(th):
+            for x in range(tw):
+                rgb = px[x, y]
+                if rgb == bg_sentinel and bg_index is not None:
+                    indices[y * tw + x] = int(bg_index)
+                else:
+                    indices[y * tw + x] = nearest_master_index(rgb)
+
+        # Step 4 (deferred): despeckle
+
+        return tw, th, bytes(indices)
+
+
+    def _ai_generate_crest_indices_from_existing_indices(self, crest_px: bytes, *, bg_choice=None, simplify_on=None, simplify_n=None, despeckle_on=None, despeckle_strength=None, tol_override=None):
+        """Re-run the AI pipeline options (bg override/simplify/despeckle) on an *existing* 78×64 crest.
+
+        This is used when the user presses 'Preview changes' in Crests mode without having imported an AI source image.
+        We do NOT auto-fit/crop/resize; geometry stays 78×64.
+        Returns (tw, th, indices_bytes).
+        """
+        if not PIL_AVAILABLE or Image is None:
+            raise RuntimeError("Pillow required (pip install pillow)")
+
+        tw, th = 78, 64
+        if len(crest_px) < tw * th:
+            crest_px = crest_px.ljust(tw * th, b"\x00")
+        else:
+            crest_px = crest_px[: tw * th]
+
+        # Build RGB canvas from current crest indices using current crest palette (0..63).
+        pal64 = list(getattr(self, "crest_palette_64", None) or CREST_TEMPLATE_64)
+        if len(pal64) < 64:
+            pal64 += [(0, 0, 0)] * (64 - len(pal64))
+        pal = pal64[:64] + [(0, 0, 0)] * (256 - 64)
+        flat = []
+        for r, g, b in pal:
+            flat.extend([int(r) & 255, int(g) & 255, int(b) & 255])
+
+        imgP = Image.frombytes("P", (tw, th), crest_px)
+        imgP.putpalette(flat)
+        img_rgb = imgP.convert("RGB")
+
+        # Read options
+        # Optional overrides are used by the Teams-tab async Preview Changes worker (avoid Tk var access in threads).
+        # Background replacement selection (None = no replacement)
+        bg_index = None
+        try:
+            if bg_choice is not None:
+                sel = str(bg_choice)
+            elif getattr(self, "ai_bg_colour_var", None) is not None:
+                sel = str(self.ai_bg_colour_var.get() or "")
+            else:
+                sel = ""
+            if sel:
+                for lab, idx in CREST_BG_OPTIONS:
+                    if lab == sel:
+                        bg_index = None if idx is None else int(idx)
+                        break
+        except Exception:
+            bg_index = None
+
+        try:
+            if tol_override is not None:
+                tol = int(tol_override)
+            else:
+                tol = int(self.ai_bg_tol_var.get()) if getattr(self, "ai_bg_tol_var", None) is not None else 30
+        except Exception:
+            tol = 30
+        tol = max(0, min(100, tol))
+
+        try:
+            if simplify_on is not None:
+                do_simplify = bool(simplify_on)
+            else:
+                do_simplify = bool(self.ai_simplify_colours_var.get()) if getattr(self, "ai_simplify_colours_var", None) is not None else False
+        except Exception:
+            do_simplify = False
+        try:
+            if simplify_n is not None:
+                n_col = int(simplify_n)
+            else:
+                n_col = int(self.ai_simplify_n_var.get()) if getattr(self, "ai_simplify_n_var", None) is not None else 12
+        except Exception:
+            n_col = 12
+        n_col = max(2, min(64, n_col))
+        try:
+            if despeckle_on is not None:
+                do_clean = bool(despeckle_on)
+            else:
+                do_clean = bool(self.ai_despeckle_var.get()) if getattr(self, "ai_despeckle_var", None) is not None else False
+        except Exception:
+            do_clean = False
+        try:
+            if despeckle_strength is not None:
+                strength = str(despeckle_strength or "Low")
+            else:
+                strength = str(self.ai_despeckle_strength_var.get() or "Low") if getattr(self, "ai_despeckle_strength_var", None) is not None else "Low"
+        except Exception:
+            strength = "Low"
+        strength = strength if strength in ("Low", "Medium", "High") else "Low"
+        iters = 1 if strength == "Low" else (2 if strength == "Medium" else 3)
+
+        master = list(getattr(self, "crest_palette_64", None) or [(0, 0, 0)] * 64)
+        master = master[:64] + [(0, 0, 0)] * (64 - len(master[:64]))
+
+        def _dist(a, b):
+            return abs(int(a[0]) - int(b[0])) + abs(int(a[1]) - int(b[1])) + abs(int(a[2]) - int(b[2]))
+
+        # Background override via edge-connected mask on current image (only if user selected a bg colour)
+        if bg_index is not None and 0 <= int(bg_index) < 64:
+            bg_rgb = img_rgb.getpixel((0, 0))
+            thr = int(3 * tol)
+            w, h = img_rgb.size
+            px = img_rgb.load()
+            seen = bytearray(w * h)
+            from collections import deque
+            q = deque()
+            def is_bg(p):
+                return _dist(p, bg_rgb) <= thr
+            # seed borders
+            for x in range(w):
+                if is_bg(px[x, 0]): q.append((x, 0))
+                if is_bg(px[x, h - 1]): q.append((x, h - 1))
+            for y in range(h):
+                if is_bg(px[0, y]): q.append((0, y))
+                if is_bg(px[w - 1, y]): q.append((w - 1, y))
+            while q:
+                x, y = q.popleft()
+                i = y * w + x
+                if seen[i]: 
+                    continue
+                if not is_bg(px[x, y]):
+                    continue
+                seen[i] = 1
+                if x > 0: q.append((x - 1, y))
+                if x + 1 < w: q.append((x + 1, y))
+                if y > 0: q.append((x, y - 1))
+                if y + 1 < h: q.append((x, y + 1))
+            fill_rgb = master[int(bg_index)]
+            for y in range(h):
+                row = y * w
+                for x in range(w):
+                    if seen[row + x]:
+                        px[x, y] = fill_rgb
+
+        # Step 3: Simplify colours (quantize/posterize BEFORE mapping), dithering OFF.
+        # Pillow's quantize API differs slightly across versions, so we try a few safe variants.
+        if do_simplify:
+            def _quantize_rgb(im, colors):
+                # Always work from RGB
+                im = im.convert("RGB")
+                # Prefer explicit dither NONE if available
+                dither_none = getattr(getattr(Image, "Dither", None), "NONE", 0)
+                # Prefer explicit quantize method if available
+                q_method = None
+                if hasattr(Image, "Quantize") and hasattr(Image.Quantize, "MEDIANCUT"):
+                    q_method = Image.Quantize.MEDIANCUT
+                elif hasattr(Image, "MEDIANCUT"):
+                    q_method = Image.MEDIANCUT
+                # Try with method + dither, then without method, then fallback convert('P')
+                try:
+                    if q_method is not None:
+                        return im.quantize(colors=colors, method=q_method, dither=dither_none).convert("RGB")
+                except Exception:
+                    pass
+                try:
+                    return im.quantize(colors=colors, dither=dither_none).convert("RGB")
+                except Exception:
+                    pass
+                try:
+                    return im.convert("P", palette=Image.Palette.ADAPTIVE, colors=colors).convert("RGB")
+                except Exception:
+                    return im
+
+            img_rgb = _quantize_rgb(img_rgb, n_col)
+
+        # Map RGB -> nearest master index (avoid 63 unless exact)
+        exact_map = {rgb: i for i, rgb in enumerate(master[:64])}
+
+        def nearest_master_index(rgb):
+            if rgb in exact_map:
+                return exact_map[rgb]
+            best_i, best_d = 0, 10**9
+            for i in range(64):
+                d = _dist(rgb, master[i])
+                if d < best_d:
+                    best_d = d
+                    best_i = i
+            # Avoid 63 if possible
+            if best_i == 63:
+                alt_i, alt_d = 0, 10**9
+                for i in range(63):
+                    d = _dist(rgb, master[i])
+                    if d < alt_d:
+                        alt_d = d
+                        alt_i = i
+                if alt_d <= best_d + 6:
+                    best_i = alt_i
+            return best_i
+
+        px = img_rgb.load()
+        out = bytearray(tw * th)
+        for y in range(th):
+            row = y * tw
+            for x in range(tw):
+                out[row + x] = nearest_master_index(px[x, y])
+
+        # Step 4: Clean small speckles (majority filter)
+        if do_clean:
+            w, h = tw, th
+            for _ in range(iters):
+                src = out[:]
+                for y in range(1, h - 1):
+                    for x in range(1, w - 1):
+                        c = src[y * w + x]
+                        neigh = [
+                            src[(y - 1) * w + (x - 1)], src[(y - 1) * w + x], src[(y - 1) * w + (x + 1)],
+                            src[y * w + (x - 1)],                         src[y * w + (x + 1)],
+                            src[(y + 1) * w + (x - 1)], src[(y + 1) * w + x], src[(y + 1) * w + (x + 1)],
+                        ]
+                        from collections import Counter
+                        cnt = Counter(neigh)
+                        best_val, best_n = cnt.most_common(1)[0]
+                        if best_val != c and best_n >= 6:
+                            out[y * w + x] = best_val
+
+        return (tw, th, bytes(out))
+
+
+    def import_ai_crest_image(self):
+        """Smart import for AI / large images.
+
+        Step 1 implementation:
+        - Accept any PNG (RGB/RGBA/Indexed) at any size.
+        - Center-crop to the crest aspect ratio, resize to the preset size using NEAREST.
+        - Map RGB -> nearest master palette index (0..63), avoiding index 63 unless exact.
+        - Write the resulting 78×64 indices into the current crest slot.
+
+        This is intentionally forgiving: users can feed 1024×1024 AI art directly.
+        """
+        from tkinter import filedialog, messagebox
+
+        try:
+            rec_start, pixel_start, pixel_len = self._current_crest_record_bounds()
+        except Exception as e:
+            messagebox.showerror("Import AI crest", str(e))
+            return
+
+        try:
+            tw = int(self.map_tile_w.get() or 0)
+            th = int(self.map_tile_h.get() or 0)
+            rec_header = int(self.map_record_header.get() or 0)
+        except Exception:
+            messagebox.showerror("Import AI crest", "Invalid crest preset configuration.")
+            return
+
+        if not PIL_AVAILABLE or Image is None:
+            messagebox.showerror(
+                "Pillow required",
+                "AI crest import requires Pillow.\n\nInstall with:\n  pip install pillow"
+            )
+            return
+
+        p = filedialog.askopenfilename(
+            title="Import AI crest image (any size)",
+            filetypes=[("Images", "*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp"), ("All files", "*.*")]
+        )
+        if not p:
+            return
+
+        try:
+            img = Image.open(p)
+
+            # Work in RGBA for reliable compositing if the source has transparency
+            if img.mode in ("RGBA", "LA") or ("transparency" in img.info):
+                rgba = img.convert("RGBA")
+                # Composite on white (safe default for crests)
+                bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+                img_rgb = Image.alpha_composite(bg, rgba).convert("RGB")
+            else:
+                img_rgb = img.convert("RGB")
+
+            # Cache original (pre-processing) RGB so users can tweak options and re-preview without re-importing
+            try:
+                self._ai_last_original_rgb = img_rgb.copy()
+                self._ai_last_source_path = p
+            except Exception:
+                pass
+
+                        # Background handling for AI import
+            # --------------------------------
+            # Tactical Manager crests are opaque (no transparency). Some AI images include large solid backdrops
+            # or unwanted margins. We:
+            #   1) Detect the dominant corner/background colour (with tolerance).
+            #   2) Build an EDGE-CONNECTED mask (flood fill from borders) of background-like pixels.
+            #   3) Auto-trim ONLY edge-connected background margins (safe: never trims enclosed interior).
+            #   4) Optionally replace edge-connected background with a selected palette index (dropdown).
+            #
+            # The dropdown options include "None" (no replacement). Even when replacement is None,
+            # trimming still runs to help header/footer designs fill the 78×64 area.
+
+            bg_sentinel = (255, 0, 255)  # magenta (unlikely in normal crests)
+            # Determine selected background replacement index (None = no replacement)
+            bg_index = None
+            try:
+                if getattr(self, "ai_bg_detect_var", None) is not None:
+                    sel = str(self.ai_bg_detect_var.get() or "").strip()
+                elif getattr(self, "ai_bg_colour_var", None) is not None:
+                    sel = str(self.ai_bg_colour_var.get() or "").strip()
+                else:
+                    sel = ""
+                for name, idx in CREST_BG_OPTIONS:
+                    if name == sel:
+                        bg_index = None if idx is None else int(idx)
+                        break
+            except Exception:
+                bg_index = None
+
+            # Tolerance for background detection (used for trimming and (if selected) replacement)
+            try:
+                if hasattr(self, "_ai_bg_tol") and self._ai_bg_tol is not None:
+                    tol = int(float(self._ai_bg_tol.get()))
+                else:
+                    tol = int(self.ai_bg_tol_var.get()) if getattr(self, "ai_bg_tol_var", None) is not None else 30
+            except Exception:
+                tol = 30
+            tol = max(0, min(100, tol))
+
+            # Sample corner patches to determine likely background colour
+            w0, h0 = img_rgb.size
+            patch = 6  # 6x6 corner sample
+            px0 = img_rgb.load()
+            sample_pts = []
+            for y in range(min(patch, h0)):
+                for x in range(min(patch, w0)):
+                    sample_pts.append(px0[x, y])  # TL
+                    sample_pts.append(px0[w0 - 1 - x, y])  # TR
+                    sample_pts.append(px0[x, h0 - 1 - y])  # BL
+                    sample_pts.append(px0[w0 - 1 - x, h0 - 1 - y])  # BR
+            bg_rgb, _ = Counter(sample_pts).most_common(1)[0]
+
+            def is_bg(c):
+                r, g, b = c
+                br, bg, bb = bg_rgb
+                dr = r - br
+                dg = g - bg
+                db = b - bb
+                return (dr * dr + dg * dg + db * db) <= (tol * tol * 3)
+
+            def edge_connected_mask(img):
+                w1, h1 = img.size
+                px = img.load()
+                seen = bytearray(w1 * h1)
+                stack = []
+
+                def mark(x, y):
+                    seen[y * w1 + x] = 1
+
+                def is_marked(x, y):
+                    return seen[y * w1 + x] != 0
+
+                # Seed border pixels
+                for x in range(w1):
+                    if is_bg(px[x, 0]):
+                        stack.append((x, 0))
+                    if h1 > 1 and is_bg(px[x, h1 - 1]):
+                        stack.append((x, h1 - 1))
+                for y in range(h1):
+                    if is_bg(px[0, y]):
+                        stack.append((0, y))
+                    if w1 > 1 and is_bg(px[w1 - 1, y]):
+                        stack.append((w1 - 1, y))
+
+                # Flood fill (4-connected)
+                while stack:
+                    x, y = stack.pop()
+                    if x < 0 or y < 0 or x >= w1 or y >= h1:
+                        continue
+                    if is_marked(x, y):
+                        continue
+                    if not is_bg(px[x, y]):
+                        continue
+                    mark(x, y)
+                    stack.append((x - 1, y))
+                    stack.append((x + 1, y))
+                    stack.append((x, y - 1))
+                    stack.append((x, y + 1))
+                return seen, w1, h1
+
+            # 1) Trim edge-connected background margins (always)
+            try:
+                seen, w1, h1 = edge_connected_mask(img_rgb)
+                minx, miny = w1, h1
+                maxx, maxy = -1, -1
+                # bbox of non-edge-bg pixels
+                for y in range(h1):
+                    row_off = y * w1
+                    for x in range(w1):
+                        if seen[row_off + x] == 0:
+                            if x < minx: minx = x
+                            if y < miny: miny = y
+                            if x > maxx: maxx = x
+                            if y > maxy: maxy = y
+                if maxx >= minx and maxy >= miny:
+                    # Expand by 1px to avoid trimming too tight
+                    minx = max(0, minx - 1)
+                    miny = max(0, miny - 1)
+                    maxx = min(w1 - 1, maxx + 1)
+                    maxy = min(h1 - 1, maxy + 1)
+                    # Only crop if it actually reduces size
+                    if (maxx - minx + 1) < w1 or (maxy - miny + 1) < h1:
+                        img_rgb = img_rgb.crop((minx, miny, maxx + 1, maxy + 1))
+            except Exception:
+                pass
+
+            # 2) If a background replacement colour is selected, tag edge-connected background pixels
+            #    with a sentinel (so later palette mapping can force them to the chosen index).
+            if bg_index is not None:
+                try:
+                    # recompute mask after potential crop
+                    seen, w1, h1 = edge_connected_mask(img_rgb)
+                    img_rgb = img_rgb.copy()
+                    px2 = img_rgb.load()
+                    for y in range(h1):
+                        row_off = y * w1
+                        for x in range(w1):
+                            if seen[row_off + x]:
+                                px2[x, y] = bg_sentinel
+                except Exception:
+                    bg_sentinel = None
+            else:
+                bg_sentinel = None
+
+# Target crest size
+            # Step 3: Simplify colours (posterize/quantize) BEFORE resize (no dithering).
+            # This reduces micro-gradients and anti-aliasing that create unstable palette mappings at 78×64.
+            try:
+                do_simplify = bool(getattr(self, "ai_simplify_colours_var", None).get()) if getattr(self, "ai_simplify_colours_var", None) is not None else False
+            except Exception:
+                do_simplify = False
+
+            if do_simplify:
+                try:
+                    n_col = int(getattr(self, "ai_simplify_n_var", None).get()) if getattr(self, "ai_simplify_n_var", None) is not None else 12
+                except Exception:
+                    n_col = 12
+                if n_col < 2:
+                    n_col = 2
+                if n_col > 64:
+                    n_col = 64
+
+                try:
+                    dither_none = 0
+                    if hasattr(Image, "Dither") and hasattr(Image.Dither, "NONE"):
+                        dither_none = Image.Dither.NONE
+                    method_mc = getattr(Image, "MEDIANCUT", 0)
+                    img_rgb = img_rgb.quantize(colors=n_col, method=method_mc, dither=dither_none).convert("RGB")
+                except Exception:
+                    pass
+
+            tw, th = 78, 64
+            w, h = img_rgb.size
+
+            # Fit entire image into crest size (no cropping) to avoid losing lettering.
+            # Important: Tactical Manager crests are opaque; top/bottom ~4px can be visually clipped by the game UI.
+            # We therefore try to keep "detail" (e.g., lettering) out of the top/bottom margins by adjusting vertical
+            # placement and, only if necessary, slightly reducing scale (never distorting).
+            layout_mode_var = getattr(self, "ai_layout_var", None)
+            if layout_mode_var is None:
+                layout_mode_var = getattr(self, "ai_layout_mode_var", None)
+            try:
+                layout_mode = str(layout_mode_var.get()) if layout_mode_var is not None else "Auto"
+            except Exception:
+                layout_mode = "Auto"
+
+            # Header/Footer wordmark layouts (e.g., CHARLTON-style) are authored to use the full 64px height.
+            # In this mode we do NOT apply the 4px 'safe band' shrink/offset logic.
+            safe_margin = 0 if layout_mode == "Header/Footer" else 4  # px
+
+            # Resize to fit within (tw, th) preserving the entire image (no crop)
+            if layout_mode == "Header/Footer":
+                # Prefer filling height first (to avoid a letterboxed look), then clamp by width if needed.
+                scale = (th / h) if h else 1.0
+                if int(round(w * scale)) > tw:
+                    scale = (tw / w) if w else 1.0
+            else:
+                scale = min(tw / w, th / h)
+            new_w = max(1, int(round(w * scale)))
+            new_h = max(1, int(round(h * scale)))
+            img_resized = img_rgb.resize((new_w, new_h), resample=Image.NEAREST)
+
+            # Map RGB -> nearest master index (avoid 63 unless exact)
+            master = getattr(self, "crest_palette_64", None) or [(0, 0, 0)] * 64
+            master = list(master[:64]) + [(0, 0, 0)] * (64 - len(master[:64]))
+            exact_map = {rgb: i for i, rgb in enumerate(master[:64])}
+
+            # Choose padding colour:
+            # - If a background override is selected, pad with that exact master palette colour.
+            # - Otherwise, pad using the resized image corner colour (keeps AI background intent).
+            try:
+                if bg_index is not None and 0 <= int(bg_index) < 64:
+                    pad_rgb = master[int(bg_index)]
+                else:
+                    pad_rgb = img_resized.getpixel((0, 0))
+            except Exception:
+                pad_rgb = img_resized.getpixel((0, 0))
+
+            def _row_dominant_colour(img, y):
+                # Most common RGB in a row (fast enough at 78px wide)
+                row = [img.getpixel((x, y)) for x in range(img.size[0])]
+                return max(set(row), key=row.count)
+
+            def _detail_extents_top_bottom(img, margin):
+                # Identify "detail" pixels in top/bottom margin bands as pixels that differ from the
+                # dominant bar/background colour in that row. This protects header/footer lettering
+                # while allowing solid bar colours to touch the edges.
+                w2, h2 = img.size
+                # Top band
+                min_detail_y = margin  # if no detail, pretend it's safely below margin
+                for y in range(min(margin, h2)):
+                    dom = _row_dominant_colour(img, y)
+                    for x in range(w2):
+                        if img.getpixel((x, y)) != dom:
+                            min_detail_y = min(min_detail_y, y)
+                            break
+                # Bottom band
+                max_detail_y = h2 - margin - 1  # if no detail, pretend it's safely above bottom margin
+                for y in range(max(0, h2 - margin), h2):
+                    dom = _row_dominant_colour(img, y)
+                    for x in range(w2):
+                        if img.getpixel((x, y)) != dom:
+                            max_detail_y = max(max_detail_y, y)
+                            break
+                return min_detail_y, max_detail_y
+
+            # If the resized content is tall and has lettering/detail in the top/bottom safe margins,
+            # adjust placement; if impossible, slightly reduce scale until it fits.
+            for _attempt in range(12):
+                min_dy, max_dy = _detail_extents_top_bottom(img_resized, safe_margin)
+
+                # Required y offset to push top detail below safe margin
+                y_min = max(0, safe_margin - min_dy)
+
+                # Maximum y offset allowed to keep bottom detail above safe margin
+                y_max = min(th - new_h, (th - safe_margin - 1) - max_dy)
+
+                if y_min <= y_max:
+                    # Choose a reasonable offset within allowed range (prefer centering)
+                    y_off = (th - new_h) // 2
+                    if y_off < y_min:
+                        y_off = y_min
+                    elif y_off > y_max:
+                        y_off = y_max
+                    break
+
+                # Not enough room: reduce height slightly (uniform scale) and retry
+                if new_h <= (th - 2 * safe_margin):
+                    # Already at/below the theoretical safe limit; stop adjusting
+                    y_off = max(0, min((th - new_h) // 2, th - new_h))
+                    break
+
+                new_h = max(th - 2 * safe_margin, new_h - 1)
+                scale = min(tw / w, new_h / h)
+                new_w = max(1, int(round(w * scale)))
+                new_h = max(1, int(round(h * scale)))
+                img_resized = img_rgb.resize((new_w, new_h), resample=Image.NEAREST)
+            else:
+                y_off = max(0, min((th - new_h) // 2, th - new_h))
+
+            # Letterbox to full crest size
+            img_small = Image.new("RGB", (tw, th), pad_rgb)
+            x_off = (tw - new_w) // 2
+            img_small.paste(img_resized, (x_off, y_off))
+
+            # If we had to offset vertically to protect header/footer lettering from the
+            # top/bottom safe bands, we may have created padding rows. For header/footer
+            # style designs, we want the colour bars to visually reach the top/bottom of
+            # the 64px area (like the original Charlton-style assets), while NEVER moving
+            # lettering into the outer safe margin.
+            #
+            # We 'bleed' the dominant colour of the first/last content rows into any
+            # padding rows. This removes black letterboxing and uses the intended bar
+            # colours, without touching enclosed interior detail.
+            def _row_dominant_colour_and_frac(im, yy):
+                w_im, h_im = im.size
+                if yy < 0: yy = 0
+                if yy >= h_im: yy = h_im - 1
+                row = [im.getpixel((xx, yy)) for xx in range(w_im)]
+                c = Counter(row)
+                (col, cnt) = c.most_common(1)[0]
+                return col, (cnt / max(1, w_im))
+
+            # Only do this when we actually have padding.
+            top_pad = y_off
+            bot_pad = th - (y_off + new_h)
+            if top_pad > 0 or bot_pad > 0:
+                # Sample colours from the pasted content rows.
+                top_col, top_frac = _row_dominant_colour_and_frac(img_small, y_off)
+                bot_col, bot_frac = _row_dominant_colour_and_frac(img_small, y_off + new_h - 1)
+
+                # Heuristic: only bleed if the row is mostly one colour (likely a bar/background)
+                # so we don't accidentally smear detailed crest edges.
+                if top_frac >= 0.70:
+                    for yy in range(0, y_off):
+                        for xx in range(tw):
+                            img_small.putpixel((xx, yy), top_col)
+                if bot_frac >= 0.70:
+                    for yy in range(y_off + new_h, th):
+                        for xx in range(tw):
+                            img_small.putpixel((xx, yy), bot_col)
+
+            def nearest_master_index(r, g, b):
+                if (r, g, b) in exact_map:
+                    return exact_map[(r, g, b)]
+                best_i, best_d = 0, 1e18
+                for mi, (mr, mg, mb) in enumerate(master[:64]):
+                    if mi == 63:
+                        continue
+                    dr = r - mr
+                    dg = g - mg
+                    db = b - mb
+                    d = dr * dr + dg * dg + db * db
+                    if d < best_d:
+                        best_d = d
+                        best_i = mi
+                return best_i
+
+            data = list(img_small.getdata())
+            if len(data) != pixel_len:
+                # Safety: should always match tw*th
+                raise ValueError(f"Unexpected resized data size: {len(data)} vs {pixel_len}")
+
+            px = bytearray(pixel_len)
+            for i, (r, g, b) in enumerate(data):
+                if bg_sentinel is not None and (r, g, b) == bg_sentinel:
+                    px[i] = bg_index  # background colour (crests are opaque)
+                else:
+                    px[i] = nearest_master_index(r, g, b)
+            # Step 4: Despeckle (remove isolated 1px noise) AFTER resize + master-index mapping.
+            # This operates on the indexed pixel buffer to keep palette semantics stable.
+            try:
+                do_despeckle = bool(getattr(self, "ai_despeckle_var", None).get()) if getattr(self, "ai_despeckle_var", None) is not None else False
+            except Exception:
+                do_despeckle = False
+
+            if do_despeckle:
+                try:
+                    strength = str(getattr(self, "ai_despeckle_strength_var", None).get()) if getattr(self, "ai_despeckle_strength_var", None) is not None else "Low"
+                except Exception:
+                    strength = "Low"
+
+                iters = 1
+                if strength.lower().startswith("med"):
+                    iters = 2
+                elif strength.lower().startswith("high"):
+                    iters = 3
+
+                W, H = tw, th
+
+                def _despeckle_once(buf: bytearray) -> bytearray:
+                    out = bytearray(buf)
+                    # Conservative majority filter: only replace a pixel if >=6 of 8 neighbors agree
+                    # on a different index. This removes isolated noise while preserving edges.
+                    for y in range(1, H - 1):
+                        row = y * W
+                        for x in range(1, W - 1):
+                            i = row + x
+                            c = buf[i]
+                            n = [
+                                buf[i - W - 1], buf[i - W], buf[i - W + 1],
+                                buf[i - 1],                buf[i + 1],
+                                buf[i + W - 1], buf[i + W], buf[i + W + 1],
+                            ]
+                            counts = {}
+                            for v in n:
+                                counts[v] = counts.get(v, 0) + 1
+                            maj_v = None
+                            maj_c = 0
+                            for v, cnt in counts.items():
+                                if cnt > maj_c:
+                                    maj_c = cnt
+                                    maj_v = v
+                            if maj_v is not None and maj_v != c and maj_c >= 6:
+                                out[i] = maj_v
+                    return out
+
+                for _ in range(iters):
+                    px = _despeckle_once(px)
+
+
+
+            # Write into file buffer
+            b = bytearray(self.map_bytes)
+            b[pixel_start:pixel_start + pixel_len] = bytes(px)
+            self.map_bytes = bytes(b)
+
+            # Keep record header sane if present (w,h)
+            if rec_header >= 4 and rec_start + 4 <= len(self.map_bytes):
+                b2 = bytearray(self.map_bytes)
+                b2[rec_start:rec_start + 4] = bytes([tw & 0xFF, (tw >> 8) & 0xFF, th & 0xFF, (th >> 8) & 0xFF])
+                self.map_bytes = bytes(b2)
+
+            self.map_info.set(
+                f"Imported AI crest image into slot {int(self.map_tile_index.get() or 0)} "
+                f"(auto-fit, {tw}×{th}, forced master indices)"
+            )
+            self.render_map_preview()
+
+        except Exception as e:
+            messagebox.showerror("Import AI crest", f"Failed to import image:\n{e}")
+            return
+
+
+    def import_current_crest_png(self):
+        """Import a PNG into the currently selected crest slot.
+
+        **Important (engine-accurate):**
+        - For crests, palette *indices* are semantic. The game uses the pixel value (0..63) as the index.
+        - Therefore, importing must be **index-preserving**: we do **not** quantize RGB/RGBA into indices.
+
+        Supported input:
+        - Paletted PNGs (mode 'P') with the correct size (78×64 for crests) where pixel values are already indices.
+
+        Safety rules:
+        - Index 0 (transparent/background) should not be used for visible pixels.
+        - Index 63 is engine-reserved and renders black in-game.
+
+        If indices 0/63 are present, the editor will offer to auto-remap them to safe indices.
+        """
+        from tkinter import filedialog, messagebox
+        try:
+            rec_start, pixel_start, pixel_len = self._current_crest_record_bounds()
+        except Exception as e:
+            messagebox.showerror("Import crest", str(e))
+            return
+
+        try:
+            tw = int(self.map_tile_w.get() or 0)
+            th = int(self.map_tile_h.get() or 0)
+            rec_stride = int(self.map_record_stride.get() or 0)
+            rec_header = int(self.map_record_header.get() or 0)
+        except Exception:
+            messagebox.showerror("Import crest", "Invalid crest preset configuration.")
+            return
+
+        if not PIL_AVAILABLE or Image is None:
+            messagebox.showerror(
+                "Pillow required",
+                "PNG import requires Pillow.\n\nInstall with:\n  pip install pillow"
+            )
+            return
+
+        p = filedialog.askopenfilename(
+            title="Import crest from PNG (indexed)",
+            filetypes=[("PNG", "*.png"), ("All files", "*.*")],
+        )
+        if not p:
+            return
+
+        def _build_safe_map(pal_list):
+            """Build a remap table for indices 0 and/or 63 if needed.
+            Returns dict old_idx->new_idx.
+            """
+            # Default safe target for 0 is 1 (usually black/outline). This is better than leaving transparency.
+            remap = {0: 1}
+
+            # For 63, pick the closest colour in the CURRENT crest palette excluding {0,63}.
+            # This keeps things stable even if the user's palette is custom.
+            try:
+                c64 = list(getattr(self, "crest_palette_64", None) or CREST_TEMPLATE_64)
+                if len(c64) < 64:
+                    c64 += [(0, 0, 0)] * (64 - len(c64))
+            except Exception:
+                c64 = list(CREST_TEMPLATE_64)
+
+            # Source RGB for index 63 from the PNG palette if available, else from current crest palette.
+            src_rgb_63 = None
+            if pal_list and len(pal_list) >= (64 * 3):
+                try:
+                    src_rgb_63 = (pal_list[63*3], pal_list[63*3+1], pal_list[63*3+2])
+                except Exception:
+                    src_rgb_63 = None
+            if src_rgb_63 is None:
+                src_rgb_63 = c64[63]
+
+            best_i, best_d = 1, 10**18
+            for i in range(1, 63):  # exclude 0 and 63
+                r, g, b = c64[i]
+                dr = int(r) - int(src_rgb_63[0])
+                dg = int(g) - int(src_rgb_63[1])
+                db = int(b) - int(src_rgb_63[2])
+                d = dr*dr + dg*dg + db*db
+                if d < best_d:
+                    best_d = d
+                    best_i = i
+            remap[63] = best_i
+            return remap
+
+        try:
+            with Image.open(p) as img:
+                # Size must match exactly.
+                if img.size != (tw, th):
+                    raise ValueError(f"PNG must be exactly {tw}×{th} pixels.")
+
+                pixel_len = tw * th
+                master = getattr(self, "crest_palette_64", None) or [(0, 0, 0)] * 64
+                exact_map = {rgb: i for i, rgb in enumerate(master[:64])}
+
+                if img.mode != "P":
+                    # If not paletted, we can still import by mapping RGB -> nearest master index.
+                    if not self.crest_force_master_on_import.get():
+                        raise ValueError(
+                            "PNG must be indexed (mode P) to preserve palette indices.\\n\\n"
+                            "Tip: export from the editor (safe indices), edit in GIMP without changing mode, then import.\\n"
+                            "Or enable 'Force master indices on import' to map RGB colours onto the master palette."
+                        )
+
+                    img_rgb = img.convert("RGB")
+                    data = list(img_rgb.getdata())
+                    px = bytearray(pixel_len)
+
+                    # Nearest-colour helper (avoid 63 unless exact)
+                    def nearest_master_index(r, g, b):
+                        if (r, g, b) in exact_map:
+                            return exact_map[(r, g, b)]
+                        best_i, best_d = 0, 1e18
+                        for mi, (mr, mg, mb) in enumerate(master[:64]):
+                            if mi == 63:
+                                continue
+                            dr = r - mr; dg = g - mg; db = b - mb
+                            d = dr*dr + dg*dg + db*db
+                            if d < best_d:
+                                best_d = d
+                                best_i = mi
+                        return best_i
+
+                    for i, (r, g, b) in enumerate(data):
+                        px[i] = nearest_master_index(r, g, b)
+
+                else:
+                    # Indexed image: read pixel indices directly (no quantization!)
+                    px = bytearray(img.tobytes())
+
+            if len(px) != pixel_len:
+                raise ValueError("Unexpected pixel data length in PNG.")
+
+            max_idx = max(px) if px else 0
+            if max_idx >= 64 and not self.crest_force_master_on_import.get():
+                # Hard fail: ICONS.CHR crests are 0..63 indices.
+                raise ValueError(
+                    f"PNG uses palette index {max_idx}, but crests only support indices 0..63.\n\n"
+                    "Either re-export as 64-colour indexed PNG, or enable 'Force master indices on import'."
+                )
+
+            # Optional: force pixels onto the current 0..63 master palette by RGB matching.
+            if self.crest_force_master_on_import.get():
+                src_pal = img.getpalette() or []
+                # Build a fast map: source index -> (r,g,b)
+                src_rgb = []
+                for i in range(256):
+                    o = i * 3
+                    if o + 2 < len(src_pal):
+                        src_rgb.append((src_pal[o], src_pal[o+1], src_pal[o+2]))
+                    else:
+                        src_rgb.append((0, 0, 0))
+
+                master = getattr(self, "crest_palette_64", None) or [(0,0,0)]*64
+                # Precompute nearest master index for each source index actually used.
+                used = set(px)
+                map_idx = {}
+                for si in used:
+                    r, g, b = src_rgb[si]
+                    # Exact match first (important for stable indices)
+                    exact = None
+                    for mi, (mr, mg, mb) in enumerate(master[:64]):
+                        if (r, g, b) == (mr, mg, mb):
+                            exact = mi
+                            break
+                    if exact is not None:
+                        map_idx[si] = exact
+                        continue
+
+                    best_i, best_d = 0, 1e18
+                    for mi, (mr, mg, mb) in enumerate(master[:64]):
+                        if mi == 63:
+                            continue  # avoid reserved index unless exact
+                        dr = r - mr; dg = g - mg; db = b - mb
+                        d = dr*dr + dg*dg + db*db
+                        if d < best_d:
+                            best_d = d
+                            best_i = mi
+                    map_idx[si] = best_i
+
+                for k in range(len(px)):
+                    px[k] = map_idx.get(px[k], 0)
+
+            used = set(px)
+            bad = []
+            if 0 in used:
+                bad.append("0")
+            if 63 in used:
+                bad.append("63")
+
+            if bad:
+                msg = (
+                    "Your PNG uses forbidden crest indices: " + ", ".join(bad) + ".\n\n"
+                    "• Index 0 is background/transparent (should not be used for visible pixels).\n"
+                    "• Index 63 is engine-reserved and renders black in-game.\n\n"
+                    "Auto-remap these indices to safe ones?"
+                )
+                if messagebox.askyesno("Remap forbidden indices?", msg):
+                    pal_list = img.getpalette()
+                    remap = _build_safe_map(pal_list)
+                    for i, v in enumerate(px):
+                        if v in remap:
+                            px[i] = remap[v]
+                else:
+                    raise ValueError("Import cancelled (forbidden indices present).")
+
+            # Patch bytes in-place (keep header + trailing bytes untouched)
+            b = bytearray(self.map_bytes)
+            b[pixel_start:pixel_start + pixel_len] = bytes(px)
+            self.map_bytes = bytes(b)
+
+            # If this record has the standard 4-byte (w,h) header, keep it sane.
+            if rec_header >= 4 and rec_start + 4 <= len(self.map_bytes):
+                b2 = bytearray(self.map_bytes)
+                b2[rec_start:rec_start + 4] = bytes([tw & 0xFF, (tw >> 8) & 0xFF, th & 0xFF, (th >> 8) & 0xFF])
+                self.map_bytes = bytes(b2)
+
+            self.map_info.set(f"Imported crest PNG (index-preserving) into slot {int(self.map_tile_index.get() or 0)}")
+            self.render_map_preview()
+
+        except Exception as e:
+            messagebox.showerror("Import crest", f"Failed to import PNG:\n{e}")
+            return
+
+
+    def apply_selected_map_guess(self):
+        s = (self.map_guess_var.get() or "").strip()
+        if not s:
+            return
+        try:
+            parts = s.split()
+            sk = int(parts[0].split("=")[1])
+            w, h = parts[1].split("x")
+            self.map_skip.set(str(sk))
+            self.map_w.set(str(int(w)))
+            self.map_h.set(str(int(h)))
+            self.map_stride.set("0")
+            self.render_map_preview()
+        except Exception:
+            return
+
+    def render_map_preview(self):
+        """Render the "After" preview from the current in-memory bytes."""
+        if not self.map_bytes:
+            messagebox.showinfo("MAP preview", "Open a .map file first.")
+            return
+
+        self._render_map_preview_from_bytes(self.map_bytes, target="after")
+
+    def render_map_before_preview(self):
+        """Render the "Before" preview from the last loaded on-disk bytes."""
+        if not getattr(self, "map_bytes_original", None):
+            # Nothing loaded yet.
+            return
+        self._render_map_preview_from_bytes(self.map_bytes_original, target="before")
+
+    def preview_map_changes(self):
+        """Reload the file from disk for the Before view, then refresh both previews."""
+        if not getattr(self, "map_path", None):
+            # Allow in-memory preview for the Team-tab crest workflow (no on-disk .map/.chr opened).
+            if getattr(self, "map_preset_kind", "") == "crests78x64" and getattr(self, "map_bytes", None):
+                if not getattr(self, "map_bytes_original", None):
+                    self.map_bytes_original = bytes(self.map_bytes)
+            else:
+                messagebox.showinfo("Preview changes", "Open a .map/.chr file first.")
+                return
+        else:
+            try:
+                self.map_bytes_original = self.map_path.read_bytes()
+            except Exception as e:
+                messagebox.showerror("Preview changes", f"Failed to reload file:\n{e}")
+                return
+
+        # Refresh both panes.
+        # NOTE: use the internal renderer directly so we *always* re-render even if
+        # render_map_preview() would early-return with a message box.
+        if getattr(self, "map_bytes_original", None):
+            self._render_map_preview_from_bytes(self.map_bytes_original, target="before")
+
+        # If we're in Crests mode and the user has previously imported an AI source image,
+        # re-run the AI pipeline using the CURRENT option settings and update the in-memory crest
+        # so the After (current) preview reflects those option changes without re-importing.
+        try:
+            mode = str(self.map_mode_var.get() or "") if getattr(self, "map_mode_var", None) is not None else ""
+        except Exception:
+            mode = ""
+        
+        if getattr(self, "map_preset_kind", "") == "crests78x64" and getattr(self, "map_bytes", None):
+            try:
+                rec_start, pixel_start, pixel_len = self._current_crest_record_bounds()
+
+                if getattr(self, "_ai_last_original_rgb", None) is not None:
+                    tw, th, new_pixels = self._ai_generate_crest_indices_from_rgb(self._ai_last_original_rgb.copy())
+                else:
+                    # No AI source image yet: re-run the option pipeline on the current in-memory crest
+                    # (geometry stays 78×64; no auto-fit/crop/resize).
+                    crest_px = bytes(self.map_bytes[pixel_start:pixel_start + pixel_len])
+                    tw, th, new_pixels = self._ai_generate_crest_indices_from_existing_indices(crest_px)
+
+                b = bytearray(self.map_bytes)
+                b[pixel_start:pixel_start + pixel_len] = new_pixels[:pixel_len]
+
+                # If record header stores w/h, keep it updated
+                try:
+                    rec_header = int(self.map_record_header.get() or 0)
+                except Exception:
+                    rec_header = 0
+                if rec_header >= 4:
+                    b[rec_start:rec_start + 4] = bytes([tw & 0xFF, (tw >> 8) & 0xFF, th & 0xFF, (th >> 8) & 0xFF])
+
+                self.map_bytes = bytes(b)
+
+            except Exception as e:
+                import traceback
+                tb = traceback.format_exc()
+                try:
+                    messagebox.showerror("Preview changes", f"Preview pipeline failed:\n{e}\n\n{tb}")
+                except Exception:
+                    print(tb)
+
+        if getattr(self, "map_bytes", None):
+            self._render_map_preview_from_bytes(self.map_bytes, target="after")
+
+
+    def revert_map_changes(self):
+        """Discard in-memory map/crest edits by reloading the file from disk and re-rendering After/Before."""
+        if not getattr(self, "map_path", None):
+            messagebox.showinfo("Revert changes", "Open a .map/.chr file first.")
+            return
+        try:
+            data = self.map_path.read_bytes()
+        except Exception as e:
+            messagebox.showerror("Revert changes", f"Failed to reload file:\n{e}")
+            return
+
+        # Reset both disk reference and current in-memory bytes
+        self.map_bytes_original = data
+        self.map_bytes = data
+
+        # Clear any cached AI source so preview pipeline doesn't unexpectedly re-apply.
+        try:
+            self._ai_last_original_rgb = None
+        except Exception:
+            pass
+
+        # Re-render both panes at the current tile index
+        try:
+            self._render_map_preview_from_bytes(self.map_bytes_original, target="before")
+        except Exception:
+            pass
+        try:
+            self._render_map_preview_from_bytes(self.map_bytes, target="after")
+        except Exception:
+            pass
+
+
+
+    def _on_map_tile_index_change(self, *_args):
+        """When stepping tiles (e.g. crests), keep both Before/After previews in sync."""
+        # Only act if we have current bytes loaded.
+        if not getattr(self, "map_bytes", None):
+            return
+        # Re-render both panes from their respective byte sources.
+        try:
+            self._render_map_preview_from_bytes(self.map_bytes, target="after")
+            if getattr(self, "map_bytes_original", None):
+                self._render_map_preview_from_bytes(self.map_bytes_original, target="before")
+        except Exception:
+            # Never crash on preview refresh; any errors will surface via the renderer.
+            return
+    def _render_map_preview_from_bytes(self, src_bytes, target="after"):
+        """Internal renderer used for both the After and Before preview panes."""
+
+        try:
+            w = int(self.map_w.get() or 0)
+            h = int(self.map_h.get() or 0)
+            skip = int(self.map_skip.get() or 0)
+            stride = int(self.map_stride.get() or 0)
+        except Exception:
+            messagebox.showerror("MAP preview", "Width/Height/Skip/Stride must be integers.")
+            return
+
+        # Tileset mode overrides width/height/stride and computes skip from tile index
+        if getattr(self, "map_tileset_mode", None) is not None and self.map_tileset_mode.get():
+            try:
+                tw = int(self.map_tile_w.get() or 0)
+                th = int(self.map_tile_h.get() or 0)
+                tidx = int(self.map_tile_index.get() or 0)
+            except Exception:
+                messagebox.showerror("MAP preview", "Tile W/Tile H/Tile index must be integers.")
+                return
+
+            if tw <= 0 or th <= 0:
+                messagebox.showerror("MAP preview", "Tile W and Tile H must be > 0.")
+                return
+
+            tile_bytes = tw * th
+            # base skip comes from Skip bytes field
+            base_skip = skip
+            try:
+                rec_stride = int(self.map_record_stride.get() or 0)
+                rec_header = int(self.map_record_header.get() or 0)
+            except Exception:
+                messagebox.showerror("MAP preview", "Record stride/header must be integers.")
+                return
+            if rec_stride <= 0:
+                rec_stride = tile_bytes
+            if rec_header < 0:
+                rec_header = 0
+            w, h = tw, th
+            stride = w
+            skip = base_skip + (tidx * rec_stride) + rec_header
+
+        if w <= 0 or h <= 0:
+            messagebox.showerror("MAP preview", "Width and Height must be > 0.")
+            return
+
+        if skip < 0 or skip >= len(src_bytes):
+            messagebox.showerror("MAP preview", "Skip is out of range.")
+            return
+
+        if stride <= 0:
+            stride = w
+
+        need = skip + (h * stride)
+        if need > len(src_bytes):
+            messagebox.showerror(
+                "MAP preview",
+                f"Not enough bytes for {w}x{h} with stride={stride} and skip={skip}.\n"
+                f"Need {need} bytes, file has {len(src_bytes)}."
+            )
+            return
+
+        # Extract pixels row-by-row (handles stride > width)
+        pixels = bytearray(w * h)
+        src = src_bytes
+        di = 0
+        si = skip
+        for _y in range(h):
+            pixels[di:di + w] = src[si:si + w]
+            di += w
+            si += stride
+
+        palette = self.map_palette
+        if self.map_preset_kind == "crests78x64" and self.crest_palette_on.get():
+            palette = self._with_crest_palette(palette)
+        # If we're previewing a crest (78×64), scale it up for readability (pixel-perfect).
+        if self.map_preset_kind == "crests78x64":
+            scale = 4  # 4×: 312×256, keeps pixels crisp for inspection
+            w2, h2 = w * scale, h * scale
+            scaled = bytearray(w2 * h2)
+            # Nearest-neighbour upscale on indexed pixels
+            for y in range(h):
+                row = pixels[y * w:(y + 1) * w]
+                # expand horizontally
+                exp_row = bytearray()
+                for px in row:
+                    exp_row.extend([px] * scale)
+                # write vertically 'scale' times
+                for sy in range(scale):
+                    dst_y = y * scale + sy
+                    di2 = dst_y * w2
+                    scaled[di2:di2 + w2] = exp_row
+            pixels_to_show = bytes(scaled)
+            ppm = self._ppm_from_indexed(pixels_to_show, w2, h2, palette)
+        else:
+            ppm = self._ppm_from_indexed(bytes(pixels), w, h, palette)
+        img = tk.PhotoImage(data=ppm)
+
+        # Keep a reference or Tk will garbage-collect it
+        if target == "before":
+            self._map_before_photo_ref = img
+            self.map_before_label.config(image=img, text="")
+        else:
+            self._map_photo_ref = img
+            self.map_preview_label.config(image=img, text="")
+    # ---- Help dialogs ----
+    def show_about_dialog(self):
+        messagebox.showinfo(
+            "About",
+            "{}\n\nVersion: {}\n\nEditor for Tactical Manager (1994)\nTeam, player, and crest editing".format(
+                EDITOR_NAME, EDITOR_VERSION
+            ),
+        )
+
+    def show_crest_workflow(self):
+        text = "\n".join([
+            "There are two supported ways to import crests:",
+            "",
+            "1) Quick AI Import (Recommended)",
+            "- Use 'Import AI Crest…'",
+            "- The editor automatically resizes the image, fixes colours, and prevents engine issues",
+            "- Safe, fast, and suitable for most players",
+            "",
+            "2) Enhanced Quality (Optional)",
+            "- Import using AI Import first",
+            "- Export the crest PNG",
+            "- Touch up pixels in GIMP (indexed mode)",
+            "- Re-import for best visual match to original game crests",
+            "",
+            "Manual editing is optional.",
+            "Full Crest Documentation is available in the Readme file (Help -> Open Readme).",
+            "If you're happy with the AI result, import and play!",
+        ])
+        messagebox.showinfo("Crest Import Workflow", text)
+
+    def open_readme(self):
+        # Try a few common readme filenames in the same folder as this script.
+        base_dir = Path(__file__).resolve().parent
+        candidates = [
+            base_dir / "README.md",
+            base_dir / "README_CRESTS.md",
+            base_dir / "README.txt",
+        ]
+        readme_path = next((p for p in candidates if p.exists()), None)
+
+        if readme_path is None:
+            messagebox.showinfo(
+                "Open Readme",
+                "No Readme file was found next to the editor.\n\n"
+                "Create one of these files in the same folder as the editor:\n"
+                "- README.md\n- README_CRESTS.md\n- README.txt",
+            )
+            return
+
+        try:
+            if hasattr(os, "startfile"):
+                os.startfile(str(readme_path))
+            else:
+                webbrowser.open(readme_path.as_uri())
+        except Exception as e:
+            messagebox.showerror("Open Readme", f"Could not open Readme:\n{e}")
+
+    # --- Team Name (writable) ------------------------------------------------
+    def _teamname_all_keys(self) -> list[str]:
+        # Canonical order for displaying/writing team-name targets.
+        return ["exe_list_1", "exe_list_2", "exe_list_3", "sides", "clubs"]
+
+    def _teamname_configured_keys(self) -> list[str]:
+        cfg = self.teamname_config
+        if cfg is None:
+            return []
+        return [k for k in self._teamname_all_keys() if k in cfg.targets]
+
+    def _teamname_is_configured(self) -> tuple[bool, str]:
+        cfg = self.teamname_config
+        if cfg is None:
+            # Distinguish "missing file" from "present but invalid/unreadable".
+            if self.teamname_config_path.exists():
+
+                err = TeamNameConfig.last_error or ""
+
+                extra = f"\n\nDetails: {err}" if err else ""
+
+                return False, (
+
+                    f"Config file found but could not be loaded (invalid JSON or unsupported fields).\n\n"
+
+                    f"Path: {self.teamname_config_path}{extra}\n\n"
+
+                    f"Tip: Use File → Team Names → Export TeamName config template… then copy your values into it."
+
+                )
+            return False, (
+                f"No config loaded. Expected: {self.teamname_config_path.name} next to the editor.\n\n"
+                f"Path: {self.teamname_config_path}"
+            )
+        keys = self._teamname_configured_keys()
+        if not keys:
+            return False, (
+                "Config has no targets configured. Add at least one target under 'targets', e.g. exe_list_1."
+            )
+        # Basic sanity: each configured target must have a non-zero layout.
+        for k in keys:
+            t = cfg.targets[k]
+            if not t.file_path:
+                return False, f"Target {k}: file_path is empty."
+            mode = str(getattr(t, "mode", "fixed_table") or "fixed_table").lower().strip()
+            if mode != "list3_stream":
+                if t.count <= 0 or t.stride <= 0 or t.max_len <= 0:
+                    return False, f"Target {k}: count/stride/max_len not set."
+            if t.mapping is not None and len(t.mapping) != 0 and len(t.mapping) != t.count:
+                return False, f"Target {k}: mapping length {len(t.mapping)} must be 0 (identity) or equal to count {t.count}."
+        return True, "OK"
+
+    def _sync_teamname_widgets(self):
+        ok, _msg = self._teamname_is_configured()
+        # Allow typing regardless of config so users can prepare a name,
+        # but only enable Apply when a valid TeamName config is loaded.
+        try:
+            self.teamname_entry.configure(state="normal")
+            self.teamname_apply_btn.configure(state=("normal" if ok else "disabled"))
+        except Exception:
+            pass
+
+    def _export_teamname_config_template(self):
+        try:
+            defaults = {
+                "tactman_exe": str((Path.cwd() / "TACTMAN.EXE").resolve()),
+                "sides_dat": str((Path.cwd() / "SIDES.DAT").resolve()),
+                "clubs_dat": str((Path.cwd() / "CLUBS.DAT").resolve()),
+            }
+            obj = TeamNameConfig.template(defaults)
+            p = filedialog.asksaveasfilename(
+                title="Save TeamName config template",
+                defaultextension=".json",
+                initialfile="teamname_config.json",
+                filetypes=[("JSON", "*.json"), ("All files", "*.*")]
+            )
+            if not p:
+                return
+            Path(p).write_text(json.dumps(obj, indent=2), encoding="utf-8")
+            messagebox.showinfo("Team Names", "Template saved.\n\nFill it in (offsets, counts, mapping arrays), then use:\nFile → Team Names → Reload TeamName config")
+        except Exception as e:
+            messagebox.showerror("Team Names", f"Could not export template:\n{e}")
+    
+    def _reload_teamname_config(self):
+        self.teamname_config = TeamNameConfig.try_load(self.teamname_config_path)
+        ok, msg = self._teamname_is_configured()
+        self._sync_teamname_widgets()
+        if ok:
+            messagebox.showinfo("Team Names", f"Loaded TeamName config:\n{self.teamname_config_path}\n\nStatus: {msg}")
+        else:
+            messagebox.showwarning("Team Names", f"TeamName config not ready:\n{msg}\n\nPath:\n{self.teamname_config_path}")
+
+    def _show_teamname_config_status(self):
+        ok, msg = self._teamname_is_configured()
+        files = []
+        if self.teamname_config:
+            for k in self._teamname_configured_keys():
+                t = self.teamname_config.targets.get(k)
+                if t:
+                    files.append(f"- {k}: {t.file_path} (base=0x{t.base_offset:X}, stride={t.stride}, count={t.count}, max_len={t.max_len})")
+        body = "\n".join(files) if files else "(no targets loaded)"
+        messagebox.showinfo("Team Names", f"Config status: {msg}\n\nTargets:\n{body}")
+
+    def _backup_once(self, file_path: Path, backups: dict[Path, Path]) -> Path:
+        if file_path in backups:
+            return backups[file_path]
+        stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        bak = file_path.with_suffix(file_path.suffix + f".bak_{stamp}")
+        shutil.copy2(file_path, bak)
+        backups[file_path] = bak
+        return bak
+
+    def _apply_team_name_from_team_tab(self):
+        new_name = (self.t_teamname.get() or "").strip()
+        self._apply_team_name_change(new_name)
+
+    def _apply_team_name_change(self, new_name: str):
+        ok, msg = self._teamname_is_configured()
+        if not ok:
+            messagebox.showerror("Team Names", f"Team Name writing is not enabled.\n\n{msg}")
+            return
+
+        team_slot_id = self._current_team_index()
+        if team_slot_id is None:
+            messagebox.showerror("Team Names", "No current team selected.")
+            return
+
+        cfg = self.teamname_config
+        assert cfg is not None
+
+        # Resolve absolute file paths (relative paths are resolved relative to config dir)
+        def resolve_path(p: str) -> Path:
+            pp = Path(p)
+            if pp.is_absolute():
+                return pp
+            return (self._teamname_cfg_dir / pp).resolve()
+
+        # Pre-validate all targets first (abort on first failure)
+        plan: list[tuple[TeamNameTargetSpec, Path, int, bytes]] = []
+        for key in self._teamname_configured_keys():
+            spec = cfg.targets[key]
+            fp = resolve_path(spec.file_path)
+            if not fp.exists():
+                raise_box = f"Missing file for target {key}:\n{fp}"
+                messagebox.showerror("Team Names", raise_box)
+                return
+
+            # Guard check (optional)
+            if spec.guard_offset is not None and spec.guard_hex:
+                try:
+                    want = bytes.fromhex(spec.guard_hex.replace(" ", ""))
+                    got = fp.read_bytes()[int(spec.guard_offset):int(spec.guard_offset) + len(want)]
+                    if got != want:
+                        messagebox.showerror(
+                            "Team Names",
+                            f"Guard check failed for {key}.\n\nExpected bytes at 0x{int(spec.guard_offset):X} do not match.\nThis likely isn't the EXE/DAT variant the config was built for."
+                        )
+                        return
+                except Exception as e:
+                    messagebox.showerror("Team Names", f"Guard check error for {key}:\n{e}")
+                    return
+
+            # Entry index mapping
+            try:
+                entry_idx = int(spec.map_team_slot_to_index(team_slot_id))
+                spec.validate_entry_index(entry_idx)
+            except Exception as e:
+                messagebox.showerror("Team Names", f"{key}: {e}")
+                return
+# Format bytes
+            try:
+                b = spec.format_bytes(new_name)
+            except Exception as e:
+                messagebox.showerror("Team Names", str(e))
+                return
+
+            off = spec.entry_offset(entry_idx)
+            # Bounds check
+            try:
+                size = fp.stat().st_size
+                if off < 0 or off + spec.stride > size:
+                    messagebox.showerror("Team Names", f"{key}: write out of bounds.\nOffset=0x{off:X} stride={spec.stride} size={size}")
+                    return
+            except Exception as e:
+                messagebox.showerror("Team Names", f"{key}: could not stat file:\n{e}")
+                return
+
+            plan.append((spec, fp, off, b))
+
+        # Transactional write with backups
+        backups: dict[Path, Path] = {}
+        try:
+            for spec, fp, off, b in plan:
+                self._backup_once(fp, backups)
+                with open(fp, "r+b") as f:
+                    f.seek(off)
+                    f.write(b)
+
+            # Verify
+            for spec, fp, off, b in plan:
+                got = fp.read_bytes()[off:off + spec.stride]
+                if got != b:
+                    messagebox.showerror("Team Names", f"Verification failed for {spec.key}.\nFile: {fp}\nOffset: 0x{off:X}")
+                    return
+
+        except Exception as e:
+            messagebox.showerror("Team Names", f"Write failed:\n{e}\n\nBackups were created for any modified files.")
+            return
+
+        # Refresh in-memory club lists (do not rebuild the Team dropdown; keep indices stable)
+        try:
+            if getattr(self, "clubs_path", None):
+                self.all_clubs = read_clubs_dat(self.clubs_path)
+                if getattr(self, "team_league_name", None):
+                    self.playable_clubs = playable_clubs_for_league(self.all_clubs, self.team_league_name)
+        except Exception:
+            pass
+
+        messagebox.showinfo("Team Names", "Team Name updated across all configured targets.\n\nBackups created:\n" + "\n".join([str(v) for v in backups.values()]))
+
+def main():
+    root = tk.Tk()
+    try:
+        style = ttk.Style()
+        if "clam" in style.theme_names():
+            style.theme_use("clam")
+    except Exception:
+        pass
+    App(root)
+    root.geometry("1040x700")
+    root.mainloop()
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,1788 @@
+import tkinter as tk
+import re
+import json
+
+def parse_int_auto(s: str) -> int:
+    """Parse either decimal or hex (0x.., $.., or bare hex if it contains A-F)."""
+    s = (s or "").strip()
+    if not s:
+        return 0
+    try:
+        if s.lower().startswith("0x"):
+            return int(s, 16)
+        if s.startswith("$"):
+            return int(s[1:], 16)
+        if re.search(r"[a-fA-F]", s):
+            return int(s, 16)
+        return int(s, 10)
+    except Exception:
+        return 0
+from pathlib import Path
+from tkinter import ttk, filedialog, messagebox
+from pathlib import Path
+
+# =========================
+# Tactical Manager (1994)
+# GUI Player Editor (PL + 1st Division only)
+# =========================
+
+# --- Constants ---
+REC_SIZE = 0x40
+SQUAD_SIZE = 20
+SQUAD_BYTES = REC_SIZE * SQUAD_SIZE  # 0x500
+AGE_BASE = 94
+
+# CLUBS.DAT: 16-byte records = 15 ASCII (space padded) + 1 byte (rep/level/unknown)
+CLUB_REC_SIZE = 16
+
+
+# TEAM*.DAT parsing (team records)
+TEAM_REC_SIZE = 0x200
+
+TEAM_OFF_MANAGER = 0x00
+TEAM_LEN_MANAGER = 20
+
+TEAM_OFF_STADIUM = 0x2A
+TEAM_LEN_STADIUM = 16
+
+TEAM_OFF_CITY = 0x3A
+TEAM_LEN_CITY = 16
+
+TEAM_OFF_NICKNAME = 0x4A
+TEAM_LEN_NICKNAME = 16
+
+TEAM_OFF_REPUTATION = 0x9B
+TEAM_OFF_COL_PRIMARY = 0x9C
+TEAM_OFF_COL_SECONDARY = 0x9D
+
+TEAM_OFF_BUDGET = 0x0DC  # 2 bytes, big-endian, £000s
+
+# Backwards-compatible TEAM aliases used in older code paths
+TEAM_OFF_REP = TEAM_OFF_REPUTATION
+TEAM_OFF_COL1 = TEAM_OFF_COL_PRIMARY
+TEAM_OFF_COL2 = TEAM_OFF_COL_SECONDARY
+TEAM_OFF_NICK = TEAM_OFF_NICKNAME
+TEAM_LEN_NICK = TEAM_LEN_NICKNAME
+
+
+
+# MANAGERS.DAT parsing (manager records)
+# Record size is not fully locked; we infer it from file length.
+# Confirmed offsets within each record:
+MAN_OFF_NAME = 0x00
+MAN_LEN_NAME = 20
+MAN_OFF_REP = 0x14
+MAN_OFF_CLASS = 0x15
+MAN_OFF_SEASON_LOSSES1 = 0x28
+MAN_OFF_SEASON_LOSSES2 = 0x2C
+MAN_OFF_STREAK_WINS = 0x3E
+MAN_OFF_STREAK_LOSSES = 0x3F
+MAN_OFF_SEASON_WINS = 0x56
+MAN_OFF_SEASON_DRAWS = 0x58
+
+# Smallest possible record size given known offsets (inclusive)
+MAN_MIN_REC_SIZE = 0x59
+# User-provided playable club ranges inside CLUBS.DAT (byte offsets, inclusive start offsets)
+PL_START_OFF = 0x0000
+PL_END_OFF   = 0x0150  # last PL club record starts here (Blackburn R)
+DIV1_START_OFF = 0x0160
+DIV1_END_OFF   = 0x02D0  # last Div1 club record starts here (Watford)
+
+def off_to_idx(off: int) -> int:
+    return off // CLUB_REC_SIZE
+
+PL_FIRST_IDX = off_to_idx(PL_START_OFF)
+PL_LAST_IDX  = off_to_idx(PL_END_OFF)
+DIV1_FIRST_IDX = off_to_idx(DIV1_START_OFF)
+DIV1_LAST_IDX  = off_to_idx(DIV1_END_OFF)
+
+# --- Helpers ---
+def u16le(b: bytes) -> int:
+    return b[0] | (b[1] << 8)
+
+
+
+def u16be(b: bytes) -> int:
+    return (b[0] << 8) | b[1]
+
+def set_u16be(buf: bytearray, off: int, val: int):
+    val = max(0, min(65535, int(val)))
+    buf[off] = (val >> 8) & 0xFF
+    buf[off + 1] = val & 0xFF
+
+
+def set_u16le(buf, off: int, val: int):
+    val = max(0, min(65535, int(val)))
+    buf[off] = val & 0xFF
+    buf[off + 1] = (val >> 8) & 0xFF
+
+def get_ascii(buf: bytes, off: int, ln: int) -> str:
+    return buf[off:off + ln].decode("ascii", errors="ignore").rstrip(" ")
+
+def set_ascii(buf, off: int, ln: int, s: str):
+    s = (s or "")[:ln]
+    raw = s.encode("ascii", errors="ignore")
+    raw = raw + b" " * (ln - len(raw))
+    buf[off:off + ln] = raw
+
+def hi_nib(x: int) -> int:
+    return (x >> 4) & 0xF
+
+def lo_nib(x: int) -> int:
+    return x & 0xF
+
+def pack_nibs(hi: int, lo: int) -> int:
+    return ((max(0, min(15, int(hi))) & 0xF) << 4) | (max(0, min(15, int(lo))) & 0xF)
+
+def get_packed_pair(byte_val: int):
+    return hi_nib(byte_val), lo_nib(byte_val)
+
+def set_packed_pair(buf, off: int, a: int, b: int):
+    buf[off] = pack_nibs(a, b)
+
+# --- Labels ---
+POS_LABELS = {
+    0x01: "GK", 0x02: "DEF", 0x03: "M/D", 0x04: "MID", 0x05: "M/A", 0x06: "ATT", 0x07: "Vacant"
+}
+STATUS_LABELS = {
+    0x01: "Role 1", 0x02: "Role 2", 0x03: "Sweeper", 0x04: "Role 4", 0x05: "Role 5", 0x06: "Role 6",
+    0x07: "Unknown (avoid)",
+    0x08: "Sub", 0x09: "Reserve", 0x0B: "Injured", 0x0C: "Vacant",
+    # OFF is match-only (sent off) and is intentionally not offered here.
+}
+INV_POS = {v: k for k, v in POS_LABELS.items()}
+INV_STATUS = {v: k for k, v in STATUS_LABELS.items()}
+
+# --- CLUBS.DAT parsing (playable only) ---
+def read_clubs_dat(path: Path) -> list[tuple[str, int, int]]:
+    """
+    Returns list of (name, rep_byte, clubs_index) for ALL records in CLUBS.DAT.
+    We filter to playable league ranges after detecting the PLAYER file.
+    """
+    raw = path.read_bytes()
+    clubs: list[tuple[str, int, int]] = []
+    n = len(raw) // CLUB_REC_SIZE
+    for i in range(n):
+        rec = raw[i * CLUB_REC_SIZE:(i + 1) * CLUB_REC_SIZE]
+        name = rec[:15].decode("ascii", errors="ignore").rstrip(" ")
+        rep = rec[15]
+        clubs.append((name, rep, i))
+
+    # Quirk: first Premier League slot is labeled "RAYL" but is Arsenal.
+    if PL_FIRST_IDX < len(clubs):
+        nm, rp, idx = clubs[PL_FIRST_IDX]
+        if nm == "RAYL":
+            clubs[PL_FIRST_IDX] = ("ARSENAL", rp, idx)
+
+    return clubs
+
+def playable_clubs_for_league(all_clubs: list[tuple[str, int, int]], league: str) -> list[tuple[str, int, int]]:
+    if league == "Premier League":
+        lo, hi = PL_FIRST_IDX, PL_LAST_IDX
+    elif league == "1st Division":
+        lo, hi = DIV1_FIRST_IDX, DIV1_LAST_IDX
+    else:
+        return []
+    out = [c for c in all_clubs if lo <= c[2] <= hi and c[0] != ""]
+    out.sort(key=lambda x: x[2])  # preserve CLUBS.DAT ordering
+    return out
+
+# --- GUI ---
+class App:
+    def __init__(self, root: tk.Tk):
+        self.root = root
+        # Ensure common vars exist regardless of which tab creates them first
+        self.v_fresh = tk.StringVar()   # Freshness (0x2A) shown as in-game value
+        self.v_hat = tk.StringVar()     # Hat tricks (0x2C hi)
+        self.root.title("Tactical Manager GUI Player Editor (PL + 1st Division)")
+
+        # Load CLUBS.DAT once (required)
+        self.clubs_path = self._find_clubs_dat()
+        if not self.clubs_path:
+            messagebox.showerror("Missing CLUBS.DAT", "Could not find CLUBS.DAT next to the script or in the same folder.")
+            raise SystemExit(1)
+        self.all_clubs = read_clubs_dat(self.clubs_path)
+
+        # Player file state
+        self.player_path: Path | None = None
+        self.data: bytearray | None = None
+        self.league_name: str | None = None
+        self.playable_clubs: list[tuple[str, int, int]] = []  # (name, rep, idx)
+        self.club_to_offset: dict[str, int] = {}
+
+        self.current_club: str | None = None
+        self.current_player_index: int | None = None
+        # Mapping from visible list row -> squad slot index (0..19)
+        self.display_to_slot: list[int] = list(range(SQUAD_SIZE))
+
+        # Search mode state (filters players across the loaded league)
+        self.search_mode: bool = False
+        # Each entry: (club_name, slot_idx, rec_idx, display_label)
+        self.search_results: list[tuple[str, int, int, str]] = []
+
+        # Team file state
+        self.team_path: Path | None = None
+        self.team_data: bytearray | None = None
+        self.team_league_name: str | None = None
+
+        # Managers file state
+        self.managers_path: Path | None = None
+        self.managers_data: bytearray | None = None
+        self.man_rec_size: int | None = None
+        self.current_manager_index: int | None = None
+
+        self._build_ui()
+
+    def _find_clubs_dat(self) -> Path | None:
+        here = Path(__file__).resolve().parent
+        for p in [here / "CLUBS.DAT", Path.cwd() / "CLUBS.DAT"]:
+            if p.exists():
+                return p
+        # support sandbox path
+        p = Path("/mnt/data/CLUBS.DAT")
+        if p.exists():
+            return p
+        return None
+
+    # ---- UI ----
+    def _build_ui(self):
+        menubar = tk.Menu(self.root)
+        fm = tk.Menu(menubar, tearoff=0)
+        fm.add_command(label="Open PLAYER*.DAT…", command=self.open_player_file)
+        fm.add_command(label="Open TEAM*.DAT…", command=self.open_team_file)
+        fm.add_command(label="Open MANAGERS.DAT…", command=self.open_managers_file)
+        fm.add_command(label="Save PLAYER", command=self.save_player_file, state="disabled")
+        fm.add_command(label="Save PLAYER As…", command=self.save_as, state="disabled")
+        fm.add_command(label="Save TEAM", command=self.save_team_file, state="disabled")
+        fm.add_command(label="Save TEAM As…", command=self.save_team_as, state="disabled")
+        fm.add_command(label="Save MANAGERS", command=self.save_managers_file, state="disabled")
+        fm.add_command(label="Save MANAGERS As…", command=self.save_managers_as, state="disabled")
+        fm.add_separator()
+        fm.add_command(label="Exit", command=self.root.quit)
+        menubar.add_cascade(label="File", menu=fm)
+        self.file_menu = fm
+        self.root.config(menu=menubar)
+
+        outer = ttk.Panedwindow(self.root, orient=tk.HORIZONTAL)
+        outer.pack(fill=tk.BOTH, expand=True)
+
+        left = ttk.Frame(outer, padding=8)
+        outer.add(left, weight=1)
+
+        team_frame = ttk.LabelFrame(left, text="Team (playable only)", padding=8)
+        team_frame.pack(fill=tk.X)
+
+        self.team_var = tk.StringVar()
+        self.team_combo = ttk.Combobox(team_frame, state="readonly", textvariable=self.team_var, values=[])
+        self.team_combo.pack(fill=tk.X, expand=True)
+        self.team_combo.bind("<<ComboboxSelected>>", lambda e: self.on_select_team())
+
+        list_frame = ttk.LabelFrame(left, text="Players (20-man squad)", padding=8)
+        list_frame.pack(fill=tk.BOTH, expand=True, pady=(8, 0))
+
+        self.player_list = tk.Listbox(list_frame, height=24)
+        self.player_list.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.player_list.bind("<<ListboxSelect>>", lambda e: self.on_select_player())
+
+        sb = ttk.Scrollbar(list_frame, orient=tk.VERTICAL, command=self.player_list.yview)
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+        self.player_list.config(yscrollcommand=sb.set)
+
+        right = ttk.Frame(outer, padding=8)
+        outer.add(right, weight=3)
+
+        self.tabs = ttk.Notebook(right)
+        self.tabs.pack(fill=tk.BOTH, expand=True)
+
+        self.tab_basic = ttk.Frame(self.tabs, padding=10)
+        self.tab_attr = ttk.Frame(self.tabs, padding=10)
+        self.tab_season = ttk.Frame(self.tabs, padding=10)
+        self.tab_disc = ttk.Frame(self.tabs, padding=10)
+        self.tab_meta = ttk.Frame(self.tabs, padding=10)
+        self.tab_neg = ttk.Frame(self.tabs, padding=10)
+
+        self.tabs.add(self.tab_basic, text="Basic")
+        self.tabs.add(self.tab_attr, text="Attributes")
+        self.tabs.add(self.tab_season, text="Season")
+        self.tabs.add(self.tab_disc, text="Discipline")
+        self.tabs.add(self.tab_meta, text="Meta / Internals")
+        self.tabs.add(self.tab_neg, text="Negatives")
+        self.tab_search = ttk.Frame(self.tabs, padding=10)
+        self.tabs.add(self.tab_search, text="Search")
+        self.tab_team = ttk.Frame(self.tabs, padding=8)
+        self.tabs.add(self.tab_team, text="Team")
+        self.tab_mgr = ttk.Frame(self.tabs, padding=8)
+        self.tabs.add(self.tab_mgr, text="Managers")
+
+        self._build_basic_tab()
+        self._build_attr_tab()
+        self._build_season_tab()
+        self._build_disc_tab()
+        self._build_meta_tab()
+        self._build_neg_tab()
+        self._build_search_tab()
+        self._build_team_tab()
+        self._build_mgr_tab()
+
+        btns = ttk.Frame(right)
+        btns.pack(fill=tk.X, pady=(8, 0))
+        self.apply_btn = ttk.Button(btns, text="Apply changes", command=self.apply_changes, state="disabled")
+        self.apply_btn.pack(side=tk.LEFT)
+        self.revert_btn = ttk.Button(btns, text="Revert", command=self.reload_current_player, state="disabled")
+        self.revert_btn.pack(side=tk.LEFT, padx=(8, 0))
+
+        ttk.Separator(btns, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=12)
+        self.god_btn = ttk.Button(btns, text="GOD Player", command=self.god_player, state="disabled")
+        self.god_btn.pack(side=tk.LEFT)
+        self.god_team_btn = ttk.Button(btns, text="GOD Team", command=self.god_team, state="disabled")
+        self.god_team_btn.pack(side=tk.LEFT, padx=(8, 0))
+
+        self.status_var = tk.StringVar(value="Open PLAYER1/PLAYER1S (PL) or PLAYER2 (1st Division).")
+        ttk.Label(self.root, textvariable=self.status_var, anchor="w").pack(fill=tk.X)
+
+    def _row(self, parent, r, label, widget):
+        ttk.Label(parent, text=label).grid(row=r, column=0, sticky="w", padx=(0, 8), pady=2)
+        widget.grid(row=r, column=1, sticky="ew", pady=2)
+        parent.grid_columnconfigure(1, weight=1)
+
+
+    # --- Team colour UI helpers (palette previews) -------------------------
+
+    def _apply_palette_override(self, pal):
+        """
+        If tm94_palette_override.json exists alongside this script, override specific palette indices.
+        This improves the preview swatches without affecting the underlying stored index values.
+        """
+        try:
+            p = Path(__file__).with_name("tm94_palette_override.json")
+            if not p.exists():
+                return pal
+            data = json.loads(p.read_text(encoding="utf-8"))
+            m = data.get("index_to_hex", {})
+            for k, v in m.items():
+                try:
+                    idx = int(k)
+                    if not (0 <= idx < 256):
+                        continue
+                    if isinstance(v, str) and v.startswith("#") and len(v) == 7:
+                        r = int(v[1:3], 16)
+                        g = int(v[3:5], 16)
+                        b = int(v[5:7], 16)
+                        pal[idx] = (r, g, b)
+                except Exception:
+                    continue
+            return pal
+        except Exception:
+            return pal
+
+
+
+    def _palette256(self):
+        """
+        Approximate 256-colour palette for preview swatches.
+        TM94 stores palette indices; the *exact* runtime palette is game-driven,
+        but this visual aid makes editing far clearer.
+        """
+        if getattr(self, "_pal256", None) is not None:
+            return self._pal256
+
+        ega16 = [
+            (0, 0, 0), (0, 0, 170), (0, 170, 0), (0, 170, 170),
+            (170, 0, 0), (170, 0, 170), (170, 85, 0), (170, 170, 170),
+            (85, 85, 85), (85, 85, 255), (85, 255, 85), (85, 255, 255),
+            (255, 85, 85), (255, 85, 255), (255, 255, 85), (255, 255, 255),
+        ]
+        pal = list(ega16)
+        steps = [0, 51, 102, 153, 204, 255]  # 6x6x6 cube (216)
+        for r in steps:
+            for g in steps:
+                for b in steps:
+                    pal.append((r, g, b))
+                    if len(pal) >= 232:
+                        break
+                if len(pal) >= 232:
+                    break
+            if len(pal) >= 232:
+                break
+        for i in range(24):  # grayscale (232–255)
+            v = int(i * 255 / 23)
+            pal.append((v, v, v))
+
+        pal = self._apply_palette_override(pal)
+
+        self._pal256 = pal[:256]
+        return self._pal256
+
+    def _rgb_hex(self, rgb):
+        r, g, b = rgb
+        return f"#{r:02x}{g:02x}{b:02x}"
+
+    def _parse_u8(self, s, default=0):
+        try:
+            v = int(str(s).strip(), 0)
+        except Exception:
+            v = default
+        return max(0, min(255, v))
+
+    def _make_colour_editor(self, parent, var: tk.StringVar):
+        """
+        Returns a frame containing:
+        - Spinbox (0..255) bound to `var`
+        - Swatch preview (Canvas)
+        """
+        pal = self._palette256()
+        frame = ttk.Frame(parent)
+
+        sb = ttk.Spinbox(frame, from_=0, to=255, width=6, textvariable=var)
+        sb.pack(side=tk.LEFT)
+
+        sw = tk.Canvas(frame, width=36, height=18, highlightthickness=1, highlightbackground="#333")
+        sw.pack(side=tk.LEFT, padx=(8, 0))
+
+        def refresh(*_):
+            idx = self._parse_u8(var.get(), 0)
+            # keep var canonical
+            if var.get().strip() != str(idx):
+                var.set(str(idx))
+            sw.delete("all")
+            sw.create_rectangle(0, 0, 36, 18, fill=self._rgb_hex(pal[idx]), outline="")
+
+        var.trace_add("write", refresh)
+        refresh()
+        return frame
+
+    def _open_team_colour_picker(self):
+        """Palette grid + examples sourced from the currently loaded TEAM*.DAT."""
+        pal = self._palette256()
+
+        win = tk.Toplevel(self.root)
+        win.title("Team header colours (palette indices)")
+        win.geometry("720x520")
+
+        ttk.Label(
+            win,
+            text="Click a swatch to set Colour 1 (0x09C). Shift+Click sets Colour 2 (0x09D).",
+            wraplength=680
+        ).pack(anchor="w", padx=10, pady=(10, 6))
+
+        top = ttk.Frame(win)
+        top.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 10))
+
+        # Palette grid (left)
+        grid = ttk.Frame(top)
+        grid.pack(side=tk.LEFT, fill=tk.BOTH, expand=False)
+
+        def set_colour(idx, secondary=False):
+            if secondary:
+                self.t_col2.set(str(idx))
+            else:
+                self.t_col1.set(str(idx))
+
+        for idx in range(256):
+            r = idx // 16
+            c = idx % 16
+            cv = tk.Canvas(grid, width=20, height=20, highlightthickness=1, highlightbackground="#444")
+            cv.grid(row=r, column=c, padx=1, pady=1)
+            cv.create_rectangle(0, 0, 20, 20, fill=self._rgb_hex(pal[idx]), outline="")
+            # keep label tiny (optional)
+            # cv.create_text(10, 10, text=str(idx), font=("TkDefaultFont", 6))
+
+            def on_click(e, i=idx):
+                set_colour(i, secondary=bool(e.state & 0x0001))  # Shift
+            cv.bind("<Button-1>", on_click)
+
+        # Examples (right)
+        right = ttk.Frame(top)
+        right.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(14, 0))
+
+        ttk.Label(right, text="Examples from loaded TEAM file").pack(anchor="w")
+
+        cols = ("idx", "col1", "col2")
+        tv = ttk.Treeview(right, columns=cols, show="headings", height=18)
+        tv.heading("idx", text="Team idx")
+        tv.heading("col1", text="Colour 1")
+        tv.heading("col2", text="Colour 2")
+        tv.column("idx", width=70, anchor="center")
+        tv.column("col1", width=90, anchor="center")
+        tv.column("col2", width=90, anchor="center")
+        tv.pack(fill=tk.BOTH, expand=True, pady=(6, 0))
+
+        # Populate from currently loaded TEAM*.DAT (if any)
+        if self.team_data is not None:
+            try:
+                total = len(self.team_data) // TEAM_REC_SIZE
+                for i in range(total):
+                    sl = self._team_slice(i)
+                    rec = self.team_data[sl]
+                    c1 = rec[TEAM_COL1_OFF]
+                    c2 = rec[TEAM_COL2_OFF]
+                    tv.insert("", "end", values=(i, c1, c2))
+            except Exception:
+                pass
+
+        btns = ttk.Frame(right)
+        btns.pack(fill=tk.X, pady=(8, 0))
+
+        def apply_from_selected():
+            sel = tv.selection()
+            if not sel:
+                return
+            vals = tv.item(sel[0], "values")
+            if len(vals) >= 3:
+                self.t_col1.set(str(vals[1]))
+                self.t_col2.set(str(vals[2]))
+
+        ttk.Button(btns, text="Copy selected colours → current team", command=apply_from_selected).pack(side=tk.LEFT)
+
+        ttk.Label(
+            win,
+            text="Note: swatches are an approximate palette preview (indices are still the real values).",
+            wraplength=680
+        ).pack(anchor="w", padx=10, pady=(0, 10))
+
+    # ----------------------------------------------------------------------
+    # ---- Tabs ----
+    def _build_basic_tab(self):
+        f = self.tab_basic
+        self.v_first = tk.StringVar()
+        self.v_surname = tk.StringVar()
+        self.v_wages = tk.StringVar()
+        self.v_value = tk.StringVar()
+        self.v_pos = tk.StringVar()
+        self.v_status = tk.StringVar()
+        self.v_age = tk.StringVar()
+        self.v_caps = tk.StringVar()
+
+        r = 0
+        self._row(f, r, "First name", ttk.Entry(f, textvariable=self.v_first)); r += 1
+        self._row(f, r, "Surname", ttk.Entry(f, textvariable=self.v_surname)); r += 1
+        self._row(f, r, "Wages (u16)", ttk.Entry(f, textvariable=self.v_wages)); r += 1
+        self._row(f, r, "Value (u16)", ttk.Entry(f, textvariable=self.v_value)); r += 1
+        self._row(f, r, "Position (0x1C)", ttk.Combobox(f, textvariable=self.v_pos, state="readonly",
+                                                        values=list(POS_LABELS.values()))); r += 1
+        self._row(f, r, "Role/Status (0x1D)", ttk.Combobox(f, textvariable=self.v_status, state="readonly",
+                                                           values=list(STATUS_LABELS.values()))); r += 1
+        self._row(f, r, "Age", ttk.Entry(f, textvariable=self.v_age)); r += 1
+        self._row(f, r, "International caps", ttk.Entry(f, textvariable=self.v_caps)); r += 1
+
+    def _build_attr_tab(self):
+        f = self.tab_attr
+        self.stats = {k: tk.StringVar() for k in [
+            "Passing", "Shooting", "Control", "Fitness", "Stamina", "Heading", "Vision", "Tackling",
+            "Reliability", "Influence", "Attitude", "Experience", "Speed", "Marking"
+        ]}
+        self.v_fresh = tk.StringVar()
+        layout = [
+            ("Passing", "Shooting"),
+            ("Control", None),
+            ("Fitness", None),
+            ("Stamina", "Heading"),
+            ("Vision", "Tackling"),
+            ("Reliability", "Influence"),
+            ("Attitude", "Experience"),
+            ("Speed", "Marking"),
+        ]
+        r = 0
+        for a, b in layout:
+            if b is None:
+                self._row(f, r, a, ttk.Entry(f, textvariable=self.stats[a])); r += 1
+            else:
+                rowf = ttk.Frame(f)
+                ttk.Label(rowf, text=a).pack(side=tk.LEFT)
+                ttk.Entry(rowf, textvariable=self.stats[a], width=6).pack(side=tk.LEFT, padx=(6, 12))
+                ttk.Label(rowf, text=b).pack(side=tk.LEFT)
+                ttk.Entry(rowf, textvariable=self.stats[b], width=6).pack(side=tk.LEFT, padx=(6, 0))
+                self._row(f, r, f"{a}/{b}", rowf); r += 1
+        self._row(f, r, "Freshness (0x2A, in-game)", ttk.Entry(f, textvariable=self.v_fresh)); r += 1
+
+    def _build_season_tab(self):
+        f = self.tab_season
+        self.v_apps = tk.StringVar()
+        self.v_goals = tk.StringVar()
+        self.v_cup = tk.StringVar()
+        self.v_mom = tk.StringVar()
+        self.v_subapps = tk.StringVar()
+        self.v_pens = tk.StringVar()
+        r = 0
+        self._row(f, r, "League apps (0x18)", ttk.Entry(f, textvariable=self.v_apps)); r += 1
+        self._row(f, r, "League goals (0x1A)", ttk.Entry(f, textvariable=self.v_goals)); r += 1
+        self._row(f, r, "Cup goals (0x1B)", ttk.Entry(f, textvariable=self.v_cup)); r += 1
+        self._row(f, r, "Penalty goals (0x2C lo)", ttk.Entry(f, textvariable=self.v_pens)); r += 1
+        self._row(f, r, "Hat tricks (0x2C hi)", ttk.Entry(f, textvariable=self.v_hat)); r += 1
+        self._row(f, r, "MoM (0x25)", ttk.Entry(f, textvariable=self.v_mom)); r += 1
+        self._row(f, r, "Sub apps (0x27)", ttk.Entry(f, textvariable=self.v_subapps)); r += 1
+
+    def _build_disc_tab(self):
+        f = self.tab_disc
+        self.v_red = tk.StringVar()
+        self.v_yellow = tk.StringVar()
+        self.v_penpts = tk.StringVar()
+        self.v_susp = tk.StringVar()
+        r = 0
+        self._row(f, r, "Red cards (0x21 hi)", ttk.Entry(f, textvariable=self.v_red)); r += 1
+        self._row(f, r, "Yellow cards (0x21 lo)", ttk.Entry(f, textvariable=self.v_yellow)); r += 1
+        self._row(f, r, "Penalty points (0x36)", ttk.Entry(f, textvariable=self.v_penpts)); r += 1
+        self._row(f, r, "Weeks suspended (0x3D)", ttk.Entry(f, textvariable=self.v_susp)); r += 1
+        ttk.Label(f, text="OFF = sent off (match-only). Do not set via editor.").grid(row=r, column=0,
+                                                                                      columnspan=2, sticky="w",
+                                                                                      pady=(10, 0))
+
+    def _build_meta_tab(self):
+        f = self.tab_meta
+        self.v_gid = tk.StringVar()
+        self.v_transfer = tk.StringVar()
+        self.v_neg = tk.StringVar()
+        self.v_flags = tk.StringVar()
+
+        self.v_x16 = tk.StringVar()
+        self.v_x19 = tk.StringVar()
+        self.v_x29 = tk.StringVar()
+        self.v_x3c = tk.StringVar()
+
+        r = 0
+        self._row(f, r, "Global ID (0x17)", ttk.Entry(f, textvariable=self.v_gid, state="readonly")); r += 1
+        self._row(f, r, "Transfer flag (0x2F)", ttk.Entry(f, textvariable=self.v_transfer)); r += 1
+        self._row(f, r, "Negative score modifier (0x35)", ttk.Entry(f, textvariable=self.v_neg)); r += 1
+        self._row(f, r, "Flags (0x3B) hex", ttk.Entry(f, textvariable=self.v_flags)); r += 1
+
+        ttk.Separator(f, orient=tk.HORIZONTAL).grid(row=r, column=0, columnspan=2, sticky="ew", pady=10); r += 1
+        ttk.Label(f, text="Engine internals (read-only)").grid(row=r, column=0, columnspan=2, sticky="w"); r += 1
+        self._row(f, r, "0x16", ttk.Entry(f, textvariable=self.v_x16, state="readonly")); r += 1
+        self._row(f, r, "0x19", ttk.Entry(f, textvariable=self.v_x19, state="readonly")); r += 1
+        self._row(f, r, "0x29", ttk.Entry(f, textvariable=self.v_x29, state="readonly")); r += 1
+        self._row(f, r, "0x3C", ttk.Entry(f, textvariable=self.v_x3c, state="readonly")); r += 1
+
+
+    # ---- Search tab ----
+
+    def _build_neg_tab(self):
+        f = self.tab_neg
+
+        # Stored as packed nibbles in 0x31
+        # low nibble: Prone to Injury
+        # high nibble: Prone to Bad Behaviour
+        self.v_injury = tk.StringVar()
+        self.v_badbeh = tk.StringVar()
+
+        # Stored as byte in 0x34
+        self.v_wild = tk.StringVar()
+
+        r = 0
+        ttk.Label(f, text="Negative modifiers (editor-safe)").grid(row=r, column=0, columnspan=2, sticky="w",
+                                                                   pady=(0, 8))
+        r += 1
+
+        self._row(f, r, "Prone to Injury (0x31 lo)", ttk.Entry(f, textvariable=self.v_injury)); r += 1
+        self._row(f, r, "Prone to Bad Behaviour (0x31 hi)", ttk.Entry(f, textvariable=self.v_badbeh)); r += 1
+        self._row(f, r, "Prone to Wild Tackling (0x34)", ttk.Entry(f, textvariable=self.v_wild)); r += 1
+
+        # Heavily Marked appears unused/always 0 in observed data
+        lab = ttk.Label(f, text="Heavily Marked: not mapped (likely unused)")
+        lab.grid(row=r, column=0, columnspan=2, sticky="w", pady=(10, 0))
+    def _build_search_tab(self):
+        """
+        Search across all players in the currently loaded PLAYER*.DAT (league-wide).
+        Criteria:
+          - Minimum thresholds for core attributes (0–10)
+          - Position filter (optional)
+          - "Required matches": how many of the specified thresholds must be met
+        Matching players appear in the left-hand Player List.
+        """
+        f = self.tab_search
+        f.columnconfigure(0, weight=1)
+
+        note = ttk.Label(
+            f,
+            text="Set minimum values (0–10). Players meeting >= the thresholds will be listed.\n"
+                 "Use 'Required matches' to allow partial matches. Position filter further refines results.\n"
+                 "Tip: leave a field blank to ignore it.",
+            justify="left"
+        )
+        note.grid(row=0, column=0, sticky="w", pady=(0, 8))
+
+        # Controls row
+        ctrl = ttk.Frame(f)
+        ctrl.grid(row=1, column=0, sticky="ew", pady=(0, 10))
+        ctrl.columnconfigure(9, weight=1)
+
+        ttk.Label(ctrl, text="Position:").grid(row=0, column=0, sticky="w")
+        self.search_pos = tk.StringVar(value="Any")
+        pos_vals = ["Any"] + [POS_LABELS[k] for k in sorted(POS_LABELS.keys()) if POS_LABELS[k] != "Vacant"]
+        self.search_pos_combo = ttk.Combobox(ctrl, state="readonly", width=8, textvariable=self.search_pos, values=pos_vals)
+        self.search_pos_combo.grid(row=0, column=1, sticky="w", padx=(6, 14))
+
+        ttk.Label(ctrl, text="Required matches:").grid(row=0, column=2, sticky="w")
+        self.search_req = tk.StringVar(value="All")
+        self.search_req_combo = ttk.Combobox(ctrl, state="readonly", width=6, textvariable=self.search_req,
+                                             values=["All", "1", "2", "3", "4", "5", "6", "7",
+                                                     "8", "9", "10", "11", "12", "13", "14"])
+        self.search_req_combo.grid(row=0, column=3, sticky="w", padx=(6, 14))
+
+        self.search_btn = ttk.Button(ctrl, text="Search", command=self.run_search, state="disabled")
+        self.search_btn.grid(row=0, column=4, sticky="w")
+
+        self.clear_btn = ttk.Button(ctrl, text="Clear results", command=self.clear_search_results, state="disabled")
+        # Initialise Search controls state
+        self._sync_search_state()
+        self.clear_btn.grid(row=0, column=5, sticky="w", padx=(8, 0))
+
+        self.search_count_var = tk.StringVar(value="")
+        ttk.Label(ctrl, textvariable=self.search_count_var).grid(row=0, column=6, sticky="w", padx=(14, 0))
+
+        # Criteria grid (core stats)
+        grid = ttk.LabelFrame(f, text="Core attributes (minimums)", padding=10)
+        grid.grid(row=2, column=0, sticky="nsew")
+        for c in range(6):
+            grid.columnconfigure(c, weight=1)
+
+        # Use the same canonical attribute labels as the Attributes tab.
+        stat_order = [
+            "Passing", "Shooting", "Control", "Fitness",
+            "Stamina", "Heading", "Vision", "Tackling",
+            "Reliability", "Influence", "Attitude", "Experience",
+            "Speed", "Marking",
+        ]
+        self.search_min_vars = {}
+        r = 0
+        c = 0
+        for stat in stat_order:
+            lab = ttk.Label(grid, text=stat)
+            lab.grid(row=r, column=c, sticky="w")
+            v = tk.StringVar(value="")
+            ent = ttk.Entry(grid, textvariable=v, width=5)
+            ent.grid(row=r, column=c+1, sticky="w", padx=(6, 14), pady=2)
+            self.search_min_vars[stat] = v
+            c += 2
+            if c >= 6:
+                r += 1
+                c = 0
+
+        # Enable search button once a PLAYER file is loaded
+        # (we call _sync_search_state from open file handlers too).
+
+    def _sync_search_state(self):
+        enabled = (self.data is not None and self.player_path is not None)
+        if hasattr(self, "search_btn"):
+            self.search_btn.config(state=("normal" if enabled else "disabled"))
+        if hasattr(self, "clear_btn"):
+            self.clear_btn.config(state=("normal" if (enabled and getattr(self, "search_mode", False)) else "disabled"))
+
+    def _stats_from_rec(self, rec: bytes) -> dict:
+        passing, shooting = get_packed_pair(rec[0x20])
+        stamina, heading = get_packed_pair(rec[0x24])
+        vision, tackling = get_packed_pair(rec[0x26])
+        rel, infl = get_packed_pair(rec[0x28])
+        att, exp = get_packed_pair(rec[0x2B])
+        spd, mark = get_packed_pair(rec[0x2D])
+        return {
+            "Passing": passing,
+            "Shooting": shooting,
+            "Control": rec[0x22],
+            "Fitness": rec[0x23],
+            "Stamina": stamina,
+            "Heading": heading,
+            "Vision": vision,
+            "Tackling": tackling,
+            "Reliability": rel,
+            "Influence": infl,
+            "Attitude": att,
+            "Experience": exp,
+            "Speed": spd,
+            "Marking": mark,
+        }
+
+    def run_search(self):
+        if self.data is None or self.player_path is None:
+            messagebox.showinfo("Search", "Open PLAYER1.DAT or PLAYER2.DAT first.")
+            return
+
+        # Parse minimum thresholds (blank = ignore)
+        mins = {}
+        for k, v in self.search_min_vars.items():
+            s = (v.get() or "").strip()
+            if s == "":
+                continue
+            try:
+                mins[k] = max(0, min(10, int(s)))
+            except ValueError:
+                messagebox.showerror("Search", f"Invalid value for {k}: '{s}'. Use 0–10 or leave blank.")
+                return
+
+        if not mins:
+            messagebox.showinfo("Search", "Enter at least one minimum attribute value (or use Clear results).")
+            return
+
+        # Required matches setting
+        req_raw = (self.search_req.get() or "All").strip()
+        req_n = None
+        if req_raw.lower() != "all":
+            try:
+                req_n = max(1, int(req_raw))
+            except ValueError:
+                req_n = None
+
+        # Position filter
+        pos_filter = (self.search_pos.get() or "Any").strip()
+
+        # Iterate all players in this league file
+        nrecs = len(self.data) // REC_SIZE
+        results = []
+        # Build offset->club name map (squad base record index)
+        # club_to_offset gives squad byte offsets for each club in this league.
+        for club_name, squad_off in self.club_to_offset.items():
+            base_rec = squad_off // REC_SIZE
+            for slot in range(SQUAD_SIZE):
+                rec_idx = base_rec + slot
+                rec = bytes(self.data[self._rec_slice(rec_idx)])
+
+                # skip vacant/blank
+                fn = get_ascii(rec, 0x0C, 6).strip()
+                sn = get_ascii(rec, 0x00, 12).strip()
+                pos = POS_LABELS.get(rec[0x1C], None)
+                st = rec[0x1D]
+                if (fn == "" and sn == "") or rec[0x1C] == 0x07 or st == 0x0C:
+                    continue
+                if pos_filter != "Any" and pos != pos_filter:
+                    continue
+
+                stats = self._stats_from_rec(rec)
+                matches = 0
+                for k, minv in mins.items():
+                    if int(stats.get(k, 0)) >= minv:
+                        matches += 1
+
+                needed = len(mins) if req_n is None else min(req_n, len(mins))
+                if matches >= needed:
+                    name = f"{fn} {sn}".strip()
+                    label = f"{club_name} — {name} ({pos})  [{matches}/{len(mins)}]"
+                    results.append((club_name, slot, rec_idx, label))
+
+        # Sort results: most matches first, then club, then name
+        results.sort(key=lambda t: (-int(re.search(r"\[(\d+)/", t[3]).group(1)) if re.search(r"\[(\d+)/", t[3]) else 0,
+                                    t[0], t[3]))
+
+        self.search_results = results
+        self.search_mode = True
+        self.player_list.delete(0, tk.END)
+        for _club, _slot, _rec_idx, label in results:
+            self.player_list.insert(tk.END, label)
+        self.display_to_slot = []  # not used in search mode
+
+        self.search_count_var.set(f"{len(results)} match(es)")
+        self.clear_btn.config(state="normal")
+        self._sync_search_state()
+        self.status_var.set(f"Search results — {self.league_name}")
+
+        # Disable apply/god until a player is selected
+        self.apply_btn.config(state="disabled")
+        self.revert_btn.config(state="disabled")
+        self.god_btn.config(state="disabled")
+
+    def clear_search_results(self, silent: bool = False):
+        """
+        Exit search mode and restore the normal 20-man squad view for the currently selected club.
+        """
+        if not getattr(self, "search_mode", False):
+            return
+        self.search_mode = False
+        self.search_results = []
+        self.search_count_var.set("")
+        self.clear_btn.config(state="disabled")
+        self._sync_search_state()
+
+        # Restore list for current club if possible
+        club = self.current_club or self.team_var.get()
+        if club and club in self.club_to_offset and self.data is not None:
+            self._populate_player_list(self.club_to_offset[club])
+            if not silent:
+                self.status_var.set(f"{club} — {self.league_name}")
+        else:
+            self.player_list.delete(0, tk.END)
+            if not silent:
+                self.status_var.set("Search cleared.")
+
+    def _build_team_tab(self):
+        f = self.tab_team
+        self.t_manager = tk.StringVar()
+        self.t_stadium = tk.StringVar()
+        self.t_city = tk.StringVar()
+        self.t_nick = tk.StringVar()
+        self.t_rep = tk.StringVar()
+        self.t_col1 = tk.StringVar()
+        self.t_col2 = tk.StringVar()
+        self.t_budget = tk.StringVar()
+
+        r = 0
+        self._row(f, r, "Manager name (0x00, 20)", ttk.Entry(f, textvariable=self.t_manager)); r += 1
+        self._row(f, r, "Stadium (0x2A, 16)", ttk.Entry(f, textvariable=self.t_stadium)); r += 1
+        self._row(f, r, "City/Area (0x3A, 16)", ttk.Entry(f, textvariable=self.t_city)); r += 1
+        self._row(f, r, "Nickname (0x4A, 16)", ttk.Entry(f, textvariable=self.t_nick)); r += 1
+        self._row(f, r, "Club reputation (0x09B)", ttk.Entry(f, textvariable=self.t_rep)); r += 1
+        self._row(f, r, "Header colour 1 (0x09C)", self._make_colour_editor(f, self.t_col1)); r += 1
+        self._row(f, r, "Header colour 2 (0x09D)", self._make_colour_editor(f, self.t_col2)); r += 1
+
+        # Palette picker + examples
+        pick = ttk.Frame(f)
+        pick.grid(row=r, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        ttk.Button(pick, text="Palette & examples…", command=self._open_team_colour_picker).pack(side=tk.LEFT)
+        r += 1
+        self._row(f, r, "Transfer budget £000s (0x0DC BE)", ttk.Entry(f, textvariable=self.t_budget)); r += 1
+
+        btns = ttk.Frame(f)
+        btns.grid(row=r, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+        self.team_apply_btn = ttk.Button(btns, text="Apply TEAM changes", command=self.apply_team_changes, state="disabled")
+        self.team_apply_btn.pack(side=tk.LEFT)
+        self.team_reload_btn = ttk.Button(btns, text="Revert TEAM", command=self.reload_current_team, state="disabled")
+        self.team_reload_btn.pack(side=tk.LEFT, padx=(8, 0))
+
+        ttk.Label(
+            f,
+            text="TEAM*.DAT uses fixed 0x200 team blocks. Budget is big-endian and stored in £000s.",
+            wraplength=520
+        ).grid(row=r+1, column=0, columnspan=2, sticky="w", pady=(10, 0))
+
+
+    def _build_mgr_tab(self):
+        f = self.tab_mgr
+        self.m_sel_var = tk.StringVar()
+        self.m_name = tk.StringVar()
+        self.m_rep = tk.StringVar()
+        self.m_class = tk.StringVar()
+        self.m_wins = tk.StringVar()
+        self.m_draws = tk.StringVar()
+        self.m_loss1 = tk.StringVar()
+        self.m_loss2 = tk.StringVar()
+        self.m_streak_w = tk.StringVar()
+        self.m_streak_l = tk.StringVar()
+
+        top = ttk.Frame(f)
+        top.pack(fill=tk.X)
+        ttk.Label(top, text="Manager record").pack(side=tk.LEFT)
+        self.mgr_combo = ttk.Combobox(top, state="readonly", textvariable=self.m_sel_var, values=[])
+        self.mgr_combo.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(8, 0))
+        self.mgr_combo.bind("<<ComboboxSelected>>", lambda e: self.on_select_manager())
+
+        form = ttk.Frame(f)
+        form.pack(fill=tk.BOTH, expand=True, pady=(10, 0))
+
+        r = 0
+        self._row(form, r, "Name (0x00, 20)", ttk.Entry(form, textvariable=self.m_name)); r += 1
+        self._row(form, r, "Reputation (0x14)", ttk.Entry(form, textvariable=self.m_rep)); r += 1
+        self._row(form, r, "Status/Class (0x15)", ttk.Entry(form, textvariable=self.m_class)); r += 1
+
+        ttk.Separator(form, orient=tk.HORIZONTAL).grid(row=r, column=0, columnspan=2, sticky="ew", pady=10); r += 1
+
+        self._row(form, r, "Season wins (0x56)", ttk.Entry(form, textvariable=self.m_wins)); r += 1
+        self._row(form, r, "Season draws (0x58)", ttk.Entry(form, textvariable=self.m_draws)); r += 1
+        self._row(form, r, "Season losses A (0x28)", ttk.Entry(form, textvariable=self.m_loss1)); r += 1
+        self._row(form, r, "Season losses B (0x2C)", ttk.Entry(form, textvariable=self.m_loss2)); r += 1
+        self._row(form, r, "Win streak (0x3E)", ttk.Entry(form, textvariable=self.m_streak_w)); r += 1
+        self._row(form, r, "Loss streak (0x3F)", ttk.Entry(form, textvariable=self.m_streak_l)); r += 1
+
+        btns = ttk.Frame(f)
+        btns.pack(fill=tk.X, pady=(10, 0))
+        self.mgr_apply_btn = ttk.Button(btns, text="Apply MANAGER changes", command=self.apply_manager_changes, state="disabled")
+        self.mgr_apply_btn.pack(side=tk.LEFT)
+        self.mgr_reload_btn = ttk.Button(btns, text="Revert MANAGER", command=self.reload_current_manager, state="disabled")
+        self.mgr_reload_btn.pack(side=tk.LEFT, padx=(8, 0))
+
+        ttk.Label(
+            f,
+            text="MANAGERS.DAT record size is inferred from file length. Offsets used: name 0x00, rep 0x14, class 0x15, "
+                 "losses 0x28/0x2C, streak 0x3E/0x3F, wins 0x56, draws 0x58.",
+            wraplength=520
+        ).pack(anchor="w", pady=(8, 0))
+
+    def _infer_manager_rec_size(self, raw: bytes) -> int:
+        # Try common fixed sizes that are >= known minimum, choose smallest that divides file length.
+        candidates = [0x5A, 0x5C, 0x60, 0x64, 0x68, 0x70, 0x80, 0x90, 0xA0, 0x100]
+        candidates = [c for c in candidates if c >= MAN_MIN_REC_SIZE and (len(raw) % c == 0)]
+        if candidates:
+            return min(candidates)
+        # Fallback: if file length is multiple of 0x10-ish, pick closest that keeps at least 2 records
+        for c in range(MAN_MIN_REC_SIZE, MAN_MIN_REC_SIZE + 0x80):
+            if len(raw) % c == 0:
+                return c
+        # Last resort: assume minimal size
+        return MAN_MIN_REC_SIZE
+
+    def open_managers_file(self):
+        try:
+            p = filedialog.askopenfilename(
+                title="Open MANAGERS.DAT",
+                filetypes=[("DAT files", "*.DAT"), ("All files", "*.*")]
+            )
+            if not p:
+                return
+            raw = Path(p).read_bytes()
+            self.man_rec_size = self._infer_manager_rec_size(raw)
+            if self.man_rec_size < MAN_MIN_REC_SIZE or (len(raw) % self.man_rec_size != 0):
+                messagebox.showerror(
+                    "Invalid MANAGERS file",
+                    f"Could not infer a valid record size. File size={len(raw)}; inferred={self.man_rec_size}."
+                )
+                return
+
+            self.managers_path = Path(p)
+            self.managers_data = bytearray(raw)
+            nrecs = len(self.managers_data) // self.man_rec_size
+
+            # Populate combobox
+            vals = []
+            for i in range(nrecs):
+                rec = bytes(self.managers_data[i*self.man_rec_size:(i+1)*self.man_rec_size])
+                nm = get_ascii(rec, MAN_OFF_NAME, MAN_LEN_NAME)
+                if not nm.strip():
+                    nm = "EMPTY"
+                vals.append(f"{i:02d}  {nm}")
+
+            self.mgr_combo["values"] = vals
+            if vals:
+                self.mgr_combo.current(0)
+                self.on_select_manager()
+
+            self.file_menu.entryconfig("Save MANAGERS", state="normal")
+            self.file_menu.entryconfig("Save MANAGERS As…", state="normal")
+            self.status_var.set(f"Loaded {self.managers_path.name} ({nrecs} managers, rec=0x{self.man_rec_size:X}).")
+            self._sync_search_state()
+
+        except Exception as e:
+            import traceback
+            messagebox.showerror("open_managers_file error", f"Failed: {e}\n\n{traceback.format_exc()}")
+
+        # Ensure search UI stays in sync after loading managers (no-op if not in search mode)
+        self._sync_search_state()
+
+    def save_managers_file(self):
+        if not self.managers_path or self.managers_data is None:
+            return
+        self.managers_path.write_bytes(bytes(self.managers_data))
+        self.status_var.set(f"Saved MANAGERS to {self.managers_path.name}")
+
+    def save_managers_as(self):
+        if self.managers_data is None:
+            return
+        p = filedialog.asksaveasfilename(
+            title="Save MANAGERS As",
+            defaultextension=".DAT",
+            filetypes=[("DAT files", "*.DAT"), ("All files", "*.*")]
+        )
+        if not p:
+            return
+        Path(p).write_bytes(bytes(self.managers_data))
+        self.status_var.set(f"Saved MANAGERS as {Path(p).name}")
+
+    def on_select_manager(self):
+        if self.managers_data is None or self.man_rec_size is None:
+            self.current_manager_index = None
+            self.mgr_apply_btn.config(state="disabled")
+            self.mgr_reload_btn.config(state="disabled")
+            return
+        sel = self.mgr_combo.current()
+        if sel < 0:
+            return
+        self.current_manager_index = sel
+        self._load_manager_record(sel)
+        self.mgr_apply_btn.config(state="normal")
+        self.mgr_reload_btn.config(state="normal")
+
+    def _mgr_slice(self, idx: int) -> slice:
+        off = idx * self.man_rec_size
+        return slice(off, off + self.man_rec_size)
+
+    def _load_manager_record(self, idx: int):
+        rec = bytes(self.managers_data[self._mgr_slice(idx)])
+        self.m_name.set(get_ascii(rec, MAN_OFF_NAME, MAN_LEN_NAME))
+        self.m_rep.set(str(rec[MAN_OFF_REP]))
+        self.m_class.set(str(rec[MAN_OFF_CLASS]))
+        self.m_loss1.set(str(rec[MAN_OFF_SEASON_LOSSES1]))
+        self.m_loss2.set(str(rec[MAN_OFF_SEASON_LOSSES2]))
+        self.m_streak_w.set(str(rec[MAN_OFF_STREAK_WINS]))
+        self.m_streak_l.set(str(rec[MAN_OFF_STREAK_LOSSES]))
+        self.m_wins.set(str(rec[MAN_OFF_SEASON_WINS]))
+        self.m_draws.set(str(rec[MAN_OFF_SEASON_DRAWS]))
+
+    def apply_manager_changes(self):
+        if self.managers_data is None or self.man_rec_size is None or self.current_manager_index is None:
+            return
+        rec = memoryview(self.managers_data)[self._mgr_slice(self.current_manager_index)]
+        try:
+            set_ascii(rec, MAN_OFF_NAME, MAN_LEN_NAME, self.m_name.get())
+            rec[MAN_OFF_REP] = max(0, min(255, int(self.m_rep.get() or 0)))
+            rec[MAN_OFF_CLASS] = max(0, min(255, int(self.m_class.get() or 0)))
+            rec[MAN_OFF_SEASON_LOSSES1] = max(0, min(255, int(self.m_loss1.get() or 0)))
+            rec[MAN_OFF_SEASON_LOSSES2] = max(0, min(255, int(self.m_loss2.get() or 0)))
+            rec[MAN_OFF_STREAK_WINS] = max(0, min(255, int(self.m_streak_w.get() or 0)))
+            rec[MAN_OFF_STREAK_LOSSES] = max(0, min(255, int(self.m_streak_l.get() or 0)))
+            rec[MAN_OFF_SEASON_WINS] = max(0, min(255, int(self.m_wins.get() or 0)))
+            rec[MAN_OFF_SEASON_DRAWS] = max(0, min(255, int(self.m_draws.get() or 0)))
+        except ValueError:
+            messagebox.showerror("Invalid value", "All manager fields must be integers (except name).")
+            return
+
+        # Refresh combobox label for this record
+        idx = self.current_manager_index
+        nm = self.m_name.get().strip() or "EMPTY"
+        vals = list(self.mgr_combo["values"])
+        if 0 <= idx < len(vals):
+            vals[idx] = f"{idx:02d}  {nm}"
+            self.mgr_combo["values"] = vals
+            self.mgr_combo.current(idx)
+
+        self.status_var.set("MANAGER updated (remember to Save MANAGERS).")
+
+    def reload_current_manager(self):
+        if self.current_manager_index is None:
+            return
+        self._load_manager_record(self.current_manager_index)
+
+    # ---- File operations ----
+
+    # ---- TEAM*.DAT operations ----
+    def _find_team_dat_default(self, league: str) -> Path | None:
+        here = Path(__file__).resolve().parent
+        if league == "Premier League":
+            candidates = [here / "TEAM1.DAT", Path.cwd() / "TEAM1.DAT", Path("/mnt/data/TEAM1.DAT")]
+        elif league == "1st Division":
+            candidates = [here / "TEAM2.DAT", Path.cwd() / "TEAM2.DAT", Path("/mnt/data/TEAM2.DAT")]
+        else:
+            candidates = []
+        for p in candidates:
+            if p.exists():
+                return p
+        return None
+
+    def open_team_file(self):
+        try:
+            p = filedialog.askopenfilename(
+                title="Open TEAM1.DAT (PL) or TEAM2.DAT (1st Division)",
+                filetypes=[("DAT files", "*.DAT"), ("All files", "*.*")]
+            )
+            if not p:
+                return
+            raw = Path(p).read_bytes()
+            if len(raw) % TEAM_REC_SIZE != 0:
+                messagebox.showerror("Invalid TEAM file", f"File size {len(raw)} is not a multiple of {TEAM_REC_SIZE}.")
+                return
+
+            self.team_path = Path(p)
+            self.team_data = bytearray(raw)
+            teams = len(self.team_data) // TEAM_REC_SIZE
+            if teams == (PL_LAST_IDX - PL_FIRST_IDX + 1):
+                self.team_league_name = "Premier League"
+            elif teams == (DIV1_LAST_IDX - DIV1_FIRST_IDX + 1):
+                self.team_league_name = "1st Division"
+            else:
+                self.team_league_name = None
+                messagebox.showerror("Unsupported TEAM file", f"TEAM file contains {teams} teams. Expected 22 (PL) or 24 (1st Division).")
+                return
+
+
+            # Ensure club dropdown is populated even if a PLAYER file isn't loaded yet.
+            if self.team_league_name:
+                # If no player league is active, temporarily treat the TEAM league as active for selection purposes.
+                if self.league_name is None:
+                    self.league_name = self.team_league_name
+
+                # If we don't yet have a playable club list (or it's for another league), rebuild it from CLUBS.DAT.
+                if (not self.playable_clubs) or (self.team_league_name != self.league_name):
+                    self.playable_clubs = playable_clubs_for_league(self.all_clubs, self.team_league_name)
+                    self.club_to_offset = {name: i * SQUAD_BYTES for i, (name, rep, idx) in enumerate(self.playable_clubs)}
+                    self.team_combo["values"] = [name for (name, rep, idx) in self.playable_clubs]
+                    if self.playable_clubs:
+                        self.team_combo.current(0)
+                        # If we don't have player data loaded, we still want team editing to work.
+                        self.current_club = self.team_var.get()
+
+            # Ensure dropdowns are populated even if no PLAYER file is loaded.
+            self.ensure_clubs_loaded()
+
+            self.file_menu.entryconfig("Save TEAM", state="normal")
+            self.file_menu.entryconfig("Save TEAM As…", state="normal")
+
+            if self.league_name and self.team_league_name == self.league_name and self.current_club:
+                self._load_team_for_current_club()
+
+            self.status_var.set(f"Loaded {self.team_path.name} ({self.team_league_name}).")
+
+        except Exception as e:
+            import traceback
+            messagebox.showerror('open_team_file error', 'Failed: %s\n\n%s' % (e, traceback.format_exc()))
+            return
+    def save_team_file(self):
+        if not self.team_path or self.team_data is None:
+            return
+        self.team_path.write_bytes(bytes(self.team_data))
+        self.status_var.set(f"Saved TEAM to {self.team_path.name}")
+
+    def save_team_as(self):
+        if self.team_data is None:
+            return
+        p = filedialog.asksaveasfilename(
+            title="Save TEAM As",
+            defaultextension=".DAT",
+            filetypes=[("DAT files", "*.DAT"), ("All files", "*.*")]
+        )
+        if not p:
+            return
+        Path(p).write_bytes(bytes(self.team_data))
+        self.status_var.set(f"Saved TEAM as {Path(p).name}")
+
+    def _team_index_for_current_club(self) -> int | None:
+        if not self.current_club or not self.playable_clubs:
+            return None
+        names = [n for (n, _rep, _idx) in self.playable_clubs]
+        try:
+            return names.index(self.current_club)
+        except ValueError:
+            return None
+
+    def _load_team_for_current_club(self):
+        if self.team_data is None:
+            if hasattr(self, "team_apply_btn"):
+                self.team_apply_btn.config(state="disabled")
+                self.team_reload_btn.config(state="disabled")
+            return
+        # Allow TEAM editing if no PLAYER file is loaded yet.
+        if self.league_name is not None and self.team_league_name != self.league_name:
+            if hasattr(self, "team_apply_btn"):
+                self.team_apply_btn.config(state="disabled")
+                self.team_reload_btn.config(state="disabled")
+            return
+        t_idx = self._team_index_for_current_club()
+        if t_idx is None:
+            self.team_apply_btn.config(state="disabled")
+            self.team_reload_btn.config(state="disabled")
+            return
+        self._load_team_record(t_idx)
+        self.team_apply_btn.config(state="normal")
+        self.team_reload_btn.config(state="normal")
+
+    def _team_slice(self, team_index: int) -> slice:
+        off = team_index * TEAM_REC_SIZE
+        return slice(off, off + TEAM_REC_SIZE)
+
+    def _load_team_record(self, team_index: int):
+        rec = bytes(self.team_data[self._team_slice(team_index)])
+        self.t_manager.set(get_ascii(rec, TEAM_OFF_MANAGER, TEAM_LEN_MANAGER))
+        self.t_stadium.set(get_ascii(rec, TEAM_OFF_STADIUM, TEAM_LEN_STADIUM))
+        self.t_city.set(get_ascii(rec, TEAM_OFF_CITY, TEAM_LEN_CITY))
+        self.t_nick.set(get_ascii(rec, TEAM_OFF_NICK, TEAM_LEN_NICK))
+        self.t_rep.set(str(rec[TEAM_OFF_REP]))
+        self.t_col1.set(str(rec[TEAM_OFF_COL1]))
+        self.t_col2.set(str(rec[TEAM_OFF_COL2]))
+        self.t_budget.set(str(u16be(rec[TEAM_OFF_BUDGET:TEAM_OFF_BUDGET + 2])))
+
+    def apply_team_changes(self):
+        if self.team_data is None or self.team_league_name != self.league_name:
+            return
+        t_idx = self._team_index_for_current_club()
+        if t_idx is None:
+            return
+        sl = self._team_slice(t_idx)
+        rec = memoryview(self.team_data)[sl]
+
+        set_ascii(rec, TEAM_OFF_MANAGER, TEAM_LEN_MANAGER, self.t_manager.get())
+        set_ascii(rec, TEAM_OFF_STADIUM, TEAM_LEN_STADIUM, self.t_stadium.get())
+        set_ascii(rec, TEAM_OFF_CITY, TEAM_LEN_CITY, self.t_city.get())
+        set_ascii(rec, TEAM_OFF_NICK, TEAM_LEN_NICK, self.t_nick.get())
+
+        try:
+            rep = int(self.t_rep.get() or 0)
+            col1 = int(self.t_col1.get() or 0)
+            col2 = int(self.t_col2.get() or 0)
+            budget = int(self.t_budget.get() or 0)
+        except ValueError:
+            messagebox.showerror("Invalid value", "Reputation/colours/budget must be integers.")
+            return
+
+        rec[TEAM_OFF_REP] = max(0, min(255, rep))
+        rec[TEAM_OFF_COL1] = max(0, min(255, col1))
+        rec[TEAM_OFF_COL2] = max(0, min(255, col2))
+        set_u16be(rec, TEAM_OFF_BUDGET, max(0, min(65535, budget)))
+
+        self.status_var.set(f"TEAM updated for {self.current_club}. Remember to Save TEAM.")
+
+    def reload_current_team(self):
+        self._load_team_for_current_club()
+
+    def ensure_clubs_loaded(self):
+        """Load CLUBS.DAT and populate playable club names for the current league."""
+        try:
+            base_dir = None
+            if getattr(self, 'player_path', None):
+                base_dir = Path(self.player_path).parent
+            elif getattr(self, 'team_path', None):
+                base_dir = Path(self.team_path).parent
+            else:
+                base_dir = Path.cwd()
+            clubs_path = base_dir / 'CLUBS.DAT'
+            if not clubs_path.exists():
+                clubs_path = Path.cwd() / 'CLUBS.DAT'
+            if not clubs_path.exists():
+                return
+            raw = clubs_path.read_bytes()
+            if len(raw) % CLUB_REC_SIZE != 0:
+                return
+            league = getattr(self, 'league_name', None) or getattr(self, 'team_league_name', None)
+            if league == '1st Division':
+                start, end = DIV1_FIRST_IDX, DIV1_LAST_IDX
+            else:
+                start, end = PL_FIRST_IDX, PL_LAST_IDX
+            clubs = []
+            for idx0 in range(start, end + 1):
+                rec = raw[idx0*CLUB_REC_SIZE:(idx0+1)*CLUB_REC_SIZE]
+                name = rec[:15].decode('ascii', errors='ignore').rstrip(' ')
+                rep = rec[15]
+                clubs.append((name, rep, idx0 - start))
+            self.playable_clubs = clubs
+            self.team_combo['values'] = [n for (n, _rep, _i) in self.playable_clubs]
+            self.player_team_combo['values'] = [n for (n, _rep, _i) in self.playable_clubs]
+        except Exception:
+            return
+
+    def open_player_file(self):
+        p = filedialog.askopenfilename(
+            title="Open PLAYER1/PLAYER1S (PL) or PLAYER2 (1st Division)",
+            filetypes=[("DAT files", "*.DAT"), ("All files", "*.*")]
+        )
+        if not p:
+            return
+        raw = Path(p).read_bytes()
+        if len(raw) % REC_SIZE != 0:
+            messagebox.showerror("Invalid file", f"File size {len(raw)} is not a multiple of {REC_SIZE}.")
+            return
+
+        self.player_path = Path(p)
+        self.data = bytearray(raw)
+
+        squads = len(self.data) // SQUAD_BYTES
+        if squads == (PL_LAST_IDX - PL_FIRST_IDX + 1):
+            self.league_name = "Premier League"
+        elif squads == (DIV1_LAST_IDX - DIV1_FIRST_IDX + 1):
+            self.league_name = "1st Division"
+        else:
+            self.league_name = None
+            self.playable_clubs = []
+            self.club_to_offset = {}
+            self.team_combo["values"] = []
+            self.team_combo.set("")
+            self.player_list.delete(0, tk.END)
+            self.apply_btn.config(state="disabled")
+            self.revert_btn.config(state="disabled")
+            self.god_btn.config(state="disabled")
+            self.god_team_btn.config(state="disabled")
+            messagebox.showerror(
+                "Unsupported file",
+                f"Opened file contains {squads} squads. This editor only supports PL (22 squads) and 1st Division (24 squads)."
+            )
+            return
+
+        # Populate playable clubs list (and only those)
+        self.playable_clubs = playable_clubs_for_league(self.all_clubs, self.league_name)
+
+        # Auto-map clubs sequentially to squad offsets (club order = squad order)
+        self.club_to_offset = {name: i * SQUAD_BYTES for i, (name, rep, idx) in enumerate(self.playable_clubs)}
+
+        # Update dropdown
+        self.team_combo["values"] = [name for (name, rep, idx) in self.playable_clubs]
+        if self.playable_clubs:
+            self.team_combo.current(0)
+            self.on_select_team()
+
+        self.file_menu.entryconfig("Save PLAYER", state="normal")
+        self.file_menu.entryconfig("Save PLAYER As…", state="normal")
+        self.status_var.set(f"Loaded {self.player_path.name}. Detected: {self.league_name} ({squads} squads).")
+
+        # Auto-load matching TEAM*.DAT if present (optional)
+        default_team = self._find_team_dat_default(self.league_name)
+        if default_team and (self.team_path is None or self.team_league_name != self.league_name):
+            try:
+                rawt = default_team.read_bytes()
+                if len(rawt) % TEAM_REC_SIZE == 0:
+                    self.team_path = default_team
+                    self.team_data = bytearray(rawt)
+                    self.team_league_name = self.league_name
+                    self.file_menu.entryconfig("Save TEAM", state="normal")
+                    self.file_menu.entryconfig("Save TEAM As…", state="normal")
+                    self._load_team_for_current_club()
+            except Exception:
+                pass
+        # Enable/disable Search tab controls now that PLAYER data is loaded
+        self._sync_search_state()
+
+
+    def save_player_file(self):
+        if not self.player_path or self.data is None:
+            return
+        self.player_path.write_bytes(bytes(self.data))
+        self.status_var.set(f"Saved to {self.player_path.name}")
+
+    def save_as(self):
+        if self.data is None:
+            return
+        p = filedialog.asksaveasfilename(
+            title="Save As",
+            defaultextension=".DAT",
+            filetypes=[("DAT files", "*.DAT"), ("All files", "*.*")]
+        )
+        if not p:
+            return
+        Path(p).write_bytes(bytes(self.data))
+        self.status_var.set(f"Saved as {Path(p).name}")
+
+    # ---- Team + player selection ----
+    def on_select_team(self):
+        # Selecting a team exits Search mode (restores normal 20-man squad view)
+        if getattr(self, "search_mode", False):
+            self.clear_search_results(silent=True)
+        club = self.team_var.get()
+        if not club:
+            return
+        self.current_club = club
+
+        # Refresh player list only if a PLAYER*.DAT is loaded.
+        if self.data is not None and club in self.club_to_offset:
+            self._populate_player_list(self.club_to_offset[club])
+            self.status_var.set(f"{club} — {self.league_name}")
+        else:
+            self.status_var.set(f"{club}")
+
+        # TEAM editing works as long as TEAM data is loaded.
+        self._load_team_for_current_club()
+
+    def _populate_player_list(self, squad_off: int):
+        self.player_list.delete(0, tk.END)
+
+        if self.data is None:
+            # No PLAYER file loaded; nothing to show.
+            return
+
+        # Build list of slots, pushing vacant records to the bottom.
+        # Vacant is typically indicated by Position=0x07 and/or Status=0x0C, and/or blank name.
+        slots = []
+        base_rec = squad_off // REC_SIZE
+        for slot in range(SQUAD_SIZE):
+            rec_idx = base_rec + slot
+            rec_off = rec_idx * REC_SIZE
+            rec = bytes(self.data[rec_off:rec_off + REC_SIZE])
+            fn = get_ascii(rec, 0x0C, 6)
+            sn = get_ascii(rec, 0x00, 12)
+            pos = rec[0x1C]
+            st = rec[0x1D]
+            is_blank = (fn.strip() == "" and sn.strip() == "")
+            is_vacant = (pos == 0x07) or (st == 0x0C) or is_blank
+            slots.append((is_vacant, slot, fn, sn))
+
+        # Sort: non-vacant first; keep original slot order within each group
+        slots.sort(key=lambda t: (t[0], t[1]))
+
+        # Save mapping from displayed row to actual slot index
+        self.display_to_slot = [t[1] for t in slots]
+
+        # Display rows as 01–20
+        for row, (_is_vacant, slot, fn, sn) in enumerate(slots, start=1):
+            self.player_list.insert(tk.END, f"{row:02d}  {fn} {sn}".strip())
+
+        self.apply_btn.config(state="disabled")
+        self.revert_btn.config(state="disabled")
+        self.god_btn.config(state="disabled")
+        self.god_team_btn.config(state="normal")
+        self.current_player_index = None
+
+    def on_select_player(self):
+        if self.data is None:
+            return
+        sel = self.player_list.curselection()
+        if not sel:
+            return
+        row = sel[0]
+
+        # Search mode: list rows map to global record indices across all clubs.
+        if getattr(self, "search_mode", False):
+            if row < 0 or row >= len(self.search_results):
+                return
+            club_name, slot, rec_idx, _label = self.search_results[row]
+            # Jump the team combobox to the matched player's club, then load the player.
+            if club_name in (self.team_combo["values"] or ()):
+                self.team_var.set(club_name)
+                self.current_club = club_name
+            self.current_player_index = rec_idx
+            self._load_player(rec_idx)
+            self.apply_btn.config(state="normal")
+            self.revert_btn.config(state="normal")
+            self.god_btn.config(state="normal")
+            # Keep search list visible; do not repopulate squad list automatically.
+            return
+
+        # Normal mode: list rows map to current club squad slots.
+        if not self.current_club:
+            return
+        if row < 0 or row >= len(self.display_to_slot):
+            return
+        slot = self.display_to_slot[row]
+
+        base_rec = self.club_to_offset[self.current_club] // REC_SIZE
+        rec_idx = base_rec + slot
+        self.current_player_index = rec_idx
+        self._load_player(rec_idx)
+        self.apply_btn.config(state="normal")
+        self.revert_btn.config(state="normal")
+        self.god_btn.config(state="normal")
+
+    def _rec_slice(self, rec_index: int) -> slice:
+        off = rec_index * REC_SIZE
+        return slice(off, off + REC_SIZE)
+
+    def _load_player(self, rec_index: int):
+        rec = bytes(self.data[self._rec_slice(rec_index)])
+
+        self.v_first.set(get_ascii(rec, 0x0C, 6))
+        self.v_surname.set(get_ascii(rec, 0x00, 12))
+        self.v_wages.set(str(str(u16be(rec[0x12:0x14]))))
+        self.v_value.set(str(str(u16be(rec[0x14:0x16]))))
+
+        self.v_pos.set(POS_LABELS.get(rec[0x1C], f"0x{rec[0x1C]:02X}"))
+        self.v_status.set(STATUS_LABELS.get(rec[0x1D], f"0x{rec[0x1D]:02X}"))
+
+        self.v_age.set(str(AGE_BASE - rec[0x1E]))
+        self.v_caps.set(str(rec[0x1F]))
+        self.v_fresh.set(str(rec[0x2A] // 2))
+
+        # season
+        self.v_apps.set(str(rec[0x18]))
+        self.v_goals.set(str(rec[0x1A]))
+        self.v_cup.set(str(rec[0x1B]))
+        # Hat tricks / Penalty goals are packed in 0x2C (hi nibble / lo nibble)
+        b2c = rec[0x2C]
+        ht = (b2c >> 4) & 0x0F
+        pens = b2c & 0x0F
+        self.v_hat.set(str(ht))
+        self.v_pens.set(str(pens))
+        self.v_mom.set(str(rec[0x25]))
+        self.v_subapps.set(str(rec[0x27]))
+
+        # discipline
+        red, yellow = get_packed_pair(rec[0x21])
+        self.v_red.set(str(red))
+        self.v_yellow.set(str(yellow))
+        ht, pens = get_packed_pair(rec[0x2C])
+        self.v_penpts.set(str(rec[0x36]))
+        self.v_susp.set(str(rec[0x3D]))
+
+        # attributes
+        passing, shooting = get_packed_pair(rec[0x20])
+        self.stats["Passing"].set(str(passing))
+        self.stats["Shooting"].set(str(shooting))
+        self.stats["Control"].set(str(rec[0x22]))
+        self.stats["Fitness"].set(str(rec[0x23]))
+        stamina, heading = get_packed_pair(rec[0x24])
+        self.stats["Stamina"].set(str(stamina))
+        self.stats["Heading"].set(str(heading))
+        vision, tackling = get_packed_pair(rec[0x26])
+        self.stats["Vision"].set(str(vision))
+        self.stats["Tackling"].set(str(tackling))
+        rel, infl = get_packed_pair(rec[0x28])
+        self.stats["Reliability"].set(str(rel))
+        self.stats["Influence"].set(str(infl))
+        att, exp = get_packed_pair(rec[0x2B])
+        self.stats["Attitude"].set(str(att))
+        self.stats["Experience"].set(str(exp))
+        spd, mark = get_packed_pair(rec[0x2D])
+        self.stats["Speed"].set(str(spd))
+        self.stats["Marking"].set(str(mark))
+
+        # meta
+        self.v_gid.set(str(rec[0x17]))
+        self.v_transfer.set(str(rec[0x2F]))
+        self.v_neg.set(str(rec[0x35]))
+        self.v_flags.set(f"0x{rec[0x3B]:02X}")
+
+        # negatives
+        b31 = rec[0x31]
+        self.v_injury.set(str(b31 & 0x0F))
+        self.v_badbeh.set(str((b31 >> 4) & 0x0F))
+        self.v_wild.set(str(rec[0x34]))
+
+        # internals read-only
+        self.v_x16.set(f"{rec[0x16]} (0x{rec[0x16]:02X})")
+        self.v_x19.set(f"{rec[0x19]} (0x{rec[0x19]:02X})")
+        self.v_x29.set(f"{rec[0x29]} (0x{rec[0x29]:02X})")
+        self.v_x3c.set(f"{rec[0x3C]} (0x{rec[0x3C]:02X})")
+
+    def reload_current_player(self):
+        if self.current_player_index is None:
+            return
+        self._load_player(self.current_player_index)
+
+    # ---- GOD logic (mutates underlying file buffer via memoryview) ----
+    def _apply_god_to_record(self, rec):
+        """
+        Max out desirable attributes for a single 0x40-byte player record (in-place).
+        - Max core attributes to 10
+        - Max freshness
+        - Heal injured roster state
+        - Clear negative traits (0x30–0x34)
+        - Clear hidden score penalty scalar (0x35)
+        - Clear suspension + penalty points
+        Does NOT touch: names, position, global id, internal bytes, captain/pen-taker flags.
+        """
+        # Core attributes to 10
+        set_packed_pair(rec, 0x20, 10, 10)  # Passing/Shooting
+        rec[0x22] = 10  # Control
+        rec[0x23] = 10  # Fitness
+        set_packed_pair(rec, 0x24, 10, 10)  # Stamina/Heading
+        set_packed_pair(rec, 0x26, 10, 10)  # Vision/Tackling
+        set_packed_pair(rec, 0x28, 10, 10)  # Reliability/Influence
+        set_packed_pair(rec, 0x2B, 10, 10)  # Attitude/Experience
+        set_packed_pair(rec, 0x2D, 10, 10)  # Speed/Marking
+
+        # Freshness max: UI 20 -> raw 40 (0x28) since stored doubled
+
+        # Heal roster injury flag: Injured -> Reserve (safe)
+        if rec[0x1D] == 0x0B:
+            rec[0x1D] = 0x09
+
+        # Clear negative traits (4 bytes) + wild-tackling modifier
+        rec[0x30] = 0
+        rec[0x31] = 0
+        rec[0x32] = 0
+        rec[0x33] = 0
+        rec[0x34] = 0
+
+        # Clear hidden total-score penalty scalar
+        rec[0x35] = 0
+
+        # Discipline clean-up
+        rec[0x3D] = 0  # weeks suspended
+        rec[0x36] = 0  # penalty points
+
+    def god_player(self):
+        if self.data is None or self.current_player_index is None:
+            return
+        rec = memoryview(self.data)[self._rec_slice(self.current_player_index)]
+        self._apply_god_to_record(rec)
+        self._load_player(self.current_player_index)
+        self.status_var.set("GOD applied to player (remember to Save).")
+
+    def god_team(self):
+        if self.data is None or not self.current_club:
+            return
+        squad_off = self.club_to_offset[self.current_club]
+        base_rec = squad_off // REC_SIZE
+
+        changed = 0
+        for slot in range(SQUAD_SIZE):
+            rec_idx = base_rec + slot
+            rec_view = memoryview(self.data)[self._rec_slice(rec_idx)]
+
+            # Skip vacant slots
+            fn = get_ascii(bytes(rec_view), 0x0C, 6).strip()
+            sn = get_ascii(bytes(rec_view), 0x00, 12).strip()
+            pos = rec_view[0x1C]
+            st = rec_view[0x1D]
+            is_blank = (fn == "" and sn == "")
+            is_vacant = (pos == 0x07) or (st == 0x0C) or is_blank
+            if is_vacant:
+                continue
+
+            self._apply_god_to_record(rec_view)
+            changed += 1
+
+        # Refresh list and clear player selection
+        self._populate_player_list(squad_off)
+        self.status_var.set(f"GOD applied to team ({changed} players). Remember to Save.")
+
+    # ---- Apply changes (mutates underlying file buffer via memoryview) ----
+    def apply_changes(self):
+        if self.data is None or self.current_player_index is None:
+            return
+
+        rec = memoryview(self.data)[self._rec_slice(self.current_player_index)]
+
+        try:
+            set_ascii(rec, 0x00, 12, self.v_surname.get())
+            set_ascii(rec, 0x0C, 6, self.v_first.get())
+
+            set_u16be(rec, 0x12, parse_int_auto(self.v_wages.get()))
+            set_u16be(rec, 0x14, parse_int_auto(self.v_value.get()))
+
+            if self.v_pos.get() in INV_POS:
+                rec[0x1C] = INV_POS[self.v_pos.get()]
+            if self.v_status.get() in INV_STATUS:
+                rec[0x1D] = INV_STATUS[self.v_status.get()]
+
+            age = max(15, min(60, int(float(self.v_age.get() or 0))))
+            rec[0x1E] = max(0, min(255, AGE_BASE - age))
+            rec[0x1F] = max(0, min(255, int(self.v_caps.get() or 0)))
+
+            fresh_ui = float(self.v_fresh.get() or 0)
+
+            rec[0x18] = max(0, min(255, int(self.v_apps.get() or 0)))
+            rec[0x1A] = max(0, min(255, int(self.v_goals.get() or 0)))
+            rec[0x1B] = max(0, min(255, int(self.v_cup.get() or 0)))
+            rec[0x25] = max(0, min(255, int(self.v_mom.get() or 0)))
+            rec[0x27] = max(0, min(255, int(self.v_subapps.get() or 0)))
+
+            set_packed_pair(rec, 0x21, int(self.v_red.get() or 0), int(self.v_yellow.get() or 0))
+            set_packed_pair(rec, 0x2C, int(self.v_hat.get() or 0), int(self.v_pens.get() or 0))
+            rec[0x36] = max(0, min(255, int(self.v_penpts.get() or 0)))
+            rec[0x3D] = max(0, min(255, int(self.v_susp.get() or 0)))
+
+            def stat(name): return max(0, min(10, int(self.stats[name].get() or 0)))
+            set_packed_pair(rec, 0x20, stat("Passing"), stat("Shooting"))
+            rec[0x22] = stat("Control")
+            rec[0x23] = stat("Fitness")
+            set_packed_pair(rec, 0x24, stat("Stamina"), stat("Heading"))
+            set_packed_pair(rec, 0x26, stat("Vision"), stat("Tackling"))
+            set_packed_pair(rec, 0x28, stat("Reliability"), stat("Influence"))
+            set_packed_pair(rec, 0x2B, stat("Attitude"), stat("Experience"))
+            set_packed_pair(rec, 0x2D, stat("Speed"), stat("Marking"))
+
+            rec[0x2F] = max(0, min(255, int(self.v_transfer.get() or 0)))
+
+            # Cap 0x35 at 0x00–0x20 (recommended safe editor range)
+            rec[0x35] = max(0, min(0x20, int(self.v_neg.get() or 0)))
+            # negatives (0x31 packed nibbles, 0x34 byte)
+            inj = max(0, min(15, int(self.v_injury.get() or 0)))
+            bad = max(0, min(15, int(self.v_badbeh.get() or 0)))
+            rec[0x31] = ((bad & 0x0F) << 4) | (inj & 0x0F)
+            rec[0x34] = max(0, min(255, int(self.v_wild.get() or 0)))
+
+
+
+            flags_s = self.v_flags.get().strip().lower()
+            flags = int(flags_s, 16) if flags_s.startswith("0x") else int(flags_s or 0)
+            rec[0x3B] = max(0, min(255, flags))
+
+        except Exception as e:
+            messagebox.showerror("Apply failed", str(e))
+            return
+
+        self._load_player(self.current_player_index)
+
+        # Refresh the visible row text for this player (preserve displayed numbering 01–20)
+        sel = self.player_list.curselection()
+        if sel:
+            row = sel[0]
+            prefix = f"{row + 1:02d}  "
+            self.player_list.delete(row)
+            self.player_list.insert(row, prefix + f"{self.v_first.get().strip()} {self.v_surname.get().strip()}".strip())
+            self.player_list.selection_set(row)
+
+        self.status_var.set("Changes applied (remember to Save).")
+
+def main():
+    root = tk.Tk()
+    try:
+        style = ttk.Style()
+        if "clam" in style.theme_names():
+            style.theme_use("clam")
+    except Exception:
+        pass
+    App(root)
+    root.geometry("1040x700")
+    root.mainloop()
+
+if __name__ == "__main__":
+    main()
