@@ -1,0 +1,523 @@
+{
+  "anchors": [
+    {
+      "Anchor": "01A2:2900",
+      "Type": "Timer/tick loop candidate",
+      "When": "Main UI idle loop (hits after a few seconds)",
+      "Purpose": "Candidate periodic hook point (was used for earlier code-cave injection).",
+      "Risk": "High - if you don’t preserve original control flow/regs, UI freezes or illegal opcodes.",
+      "_Merge_Source": [
+        "rev2",
+        "(1)"
+      ],
+      "_Merge_Note": "Identical entry present in multiple source documents and merged into one record."
+    },
+    {
+      "Anchor": "01A2:C2A0",
+      "Type": "Match-cycle state helper",
+      "When": "During match.map handling / overlay table walk (called from 0F90:3888)",
+      "Purpose": "Updates ds:[647B]; compares es:[849E] against 0x002E; correlates with BPM 3320:849E/84A0 changes.",
+      "Risk": "Medium - semantics not fully mapped.",
+      "_Merge_Source": [
+        "rev2",
+        "(1)"
+      ],
+      "_Merge_Note": "Identical entry present in multiple source documents and merged into one record."
+    },
+    {
+      "Anchor": "0F90:3888",
+      "Type": "Overlay table walker",
+      "When": "match.map loaded / processed",
+      "Purpose": "Calls 01A2:C2A0 and uses [3886] index + pointer tables to drive progression.",
+      "Risk": "Medium.",
+      "_Merge_Source": [
+        "rev2",
+        "(1)"
+      ],
+      "_Merge_Note": "Identical entry present in multiple source documents and merged into one record."
+    },
+    {
+      "Anchor": "1DB6:BBBA",
+      "Type": "Read wrapper (chunked)",
+      "When": "During match.map load pipeline",
+      "Purpose": "Higher-level reader around INT21/AH=3F; called from 1DB6:A6E3 and 1DB6:B10A.",
+      "Risk": "Low as anchor; don’t patch without full call/arg understanding.",
+      "_Merge_Source": [
+        "rev2",
+        "(1)"
+      ],
+      "_Merge_Note": "Identical entry present in multiple source documents and merged into one record."
+    },
+    {
+      "Anchor": "1DB6:BBEC / 1DB6:BBF2",
+      "Type": "INT21 read stub",
+      "When": "Inside 1DB6:BBBA path",
+      "Purpose": "Sets up LDS DX,[bp+08]; AH=3F; INT21; error handling.",
+      "Risk": "Low as anchor; patching here affects many reads.",
+      "_Merge_Source": [
+        "rev2",
+        "(1)"
+      ],
+      "_Merge_Note": "Identical entry present in multiple source documents and merged into one record."
+    },
+    {
+      "Anchor": "1DB6:2A8E (and 2000:ebc2)",
+      "Type": "Mouse poll wrapper",
+      "When": "Constantly in UI loop",
+      "Purpose": "INT33 AX=5 poll; packages CX/DX/BL; passes to normalization helper.",
+      "Risk": "Not a click-dispatch; too hot to hook unless gated.",
+      "_Merge_Source": [
+        "rev2",
+        "(1)"
+      ],
+      "_Merge_Note": "Identical entry present in multiple source documents and merged into one record."
+    },
+    {
+      "Anchor": "ES:[75AA] == 0x13 gate",
+      "Type": "Flag / mode gate used by multiple helpers",
+      "When": "UI/mouse normalization (and others)",
+      "Purpose": "Conditional SHR/SHL of coordinate-related params when flag set.",
+      "Risk": "High if you force it; affects input scaling/logic and can break UI clicks.",
+      "_Merge_Source": [
+        "rev2",
+        "(1)"
+      ],
+      "_Merge_Note": "Identical entry present in multiple source documents and merged into one record."
+    },
+    {
+      "Anchor": "DS:3320:3886 (u16)",
+      "Type": "Data (counter)",
+      "When": "End of each league match-day / week advancement path",
+      "Purpose": "In-RAM week counter; increments via code at 0F90:3968. Used in UI logic (e.g., tables/results indexing).",
+      "Risk": "High",
+      "Notes": "Observed BPM: 3320:3886 increments after league games; 3320:3888 increments after cup games and also after league games. Likely week vs event counter.",
+      "_Merge_Source": [
+        "rev2",
+        "(1)"
+      ],
+      "_Merge_Note": "Identical entry present in multiple source documents and merged into one record."
+    },
+    {
+      "Anchor": "DS:3320:3888 (u16)",
+      "Type": "Data (counter)",
+      "When": "End of each calendar event / fixture block completion",
+      "Purpose": "In-RAM season event counter; increments via code at 0F90:78A4 inside 0F90:7878 handler.",
+      "Risk": "High",
+      "Notes": "Observed BPM: 3320:3888 increments after cup games; both 3886/3888 increment after league games.",
+      "_Merge_Source": [
+        "rev2",
+        "(1)"
+      ],
+      "_Merge_Note": "Identical entry present in multiple source documents and merged into one record."
+    },
+    {
+      "Anchor": "0F90:3968  inc word [3886]",
+      "Type": "Code (end-of-event bookkeeping)",
+      "When": "Return-to-UI tail after match cycle completes",
+      "Purpose": "Increments week counter (3320:3886) and then tests low bits (test byte [3886],03) to branch UI refresh logic.",
+      "Risk": "Medium",
+      "Notes": "Seen in code window: push cs; call 0F90:34E0; inc [3886]; test [3886],03; jne ...",
+      "_Merge_Source": [
+        "rev2",
+        "(1)"
+      ],
+      "_Merge_Note": "Identical entry present in multiple source documents and merged into one record."
+    },
+    {
+      "Anchor": "0F90:7878..78A4  inc word [3888]",
+      "Type": "Code (event dispatch / results routing)",
+      "When": "End of match-cycle, before returning to UI dispatcher",
+      "Purpose": "Reads event-type byte from table [342A+event] and stores to 3320:84A2; calls subroutines; increments event counter 3320:3888 at 0F90:78A4.",
+      "Risk": "Medium",
+      "Notes": "Key sequence: mov bx,[3888]; mov al,[bx+342A]; mov [84A2],al; ...; inc [3888].",
+      "_Merge_Source": [
+        "rev2",
+        "(1)"
+      ],
+      "_Merge_Note": "Identical entry present in multiple source documents and merged into one record."
+    },
+    {
+      "Anchor": "1DB6:2AEE  mov [bp-02],bl (mouse button state)",
+      "Type": "Code (input handling)",
+      "When": "Used by multiple UI screens (results, league table, squad screen, football click path)",
+      "Purpose": "Stores mouse button status (BL from INT 33h AX=6) into local [bp-02] for click handling and for 1DB6:29EE copy routine.",
+      "Risk": "High",
+      "Notes": "Patching here can force right-click and auto-dismiss screens but affects many menus. Minimal force-right-click patch tested: SM 1DB6:2AEE B3 01 90 (sets BL=1, NOP) — dismisses widely, breaks some screens.",
+      "_Merge_Source": [
+        "rev2",
+        "(1)"
+      ],
+      "_Merge_Note": "Identical entry present in multiple source documents and merged into one record."
+    },
+    {
+      "Anchor": "1DB6:2AE0..2AEB  INT 33h AX=5,BX=1 (mouse press info)",
+      "Type": "Code (input handling)",
+      "When": "Called in results/menu click handler (e.g., 1DB6:2B8A/2ADA family)",
+      "Purpose": "Queries mouse button press information; feeds into [bp-06]=CX,[bp-04]=DX,[bp-02]=BL.",
+      "Risk": "Medium",
+      "Notes": "Sequence: mov ax,0005; mov bx,0001; int 33.",
+      "_Merge_Source": [
+        "rev2",
+        "(1)"
+      ],
+      "_Merge_Note": "Identical entry present in multiple source documents and merged into one record."
+    },
+    {
+      "Anchor": "01A2:3084..30A9  main UI icon hit-test (ES=331F mouse coords)",
+      "Type": "Code (UI dispatcher)",
+      "When": "Main UI, on click of many icons (load/save, cups, tables, football, etc.)",
+      "Purpose": "Bounds-checks mouse X/Y (ES:[0000], ES:[0002]) against icon rectangle; on pass routes to icon-specific handlers (eventually can reach 01A2:359B for football).",
+      "Risk": "Medium",
+      "Notes": "Values in ES:[0000]/[0002] differ per icon; BP here hits for many menu clicks.",
+      "_Merge_Source": [
+        "rev2",
+        "(1)"
+      ],
+      "_Merge_Note": "Identical entry present in multiple source documents and merged into one record."
+    },
+    {
+      "Anchor": "01A2:306C  cmp byte [bp+06],0A ... call 01A2:1DB6 (local)",
+      "Type": "Code (UI state/update)",
+      "When": "Pre-dispatch logic around main UI click handling",
+      "Purpose": "Part of the same click handling chain leading into 01A2:3084 hit-test and downstream handlers.",
+      "Risk": "Low",
+      "Notes": "Seen on football click dumps; sets [bp+06] and calls internal 01A2:1DB6.",
+      "_Merge_Source": [
+        "rev2",
+        "(1)"
+      ],
+      "_Merge_Note": "Identical entry present in multiple source documents and merged into one record."
+    },
+    {
+      "Anchor": "01A2:359B  call 1DB6:2A1E; call 0F90:7878; call 1DB6:2A14",
+      "Type": "Code (match-cycle orchestration)",
+      "When": "Reached on football click; also used by prior auto-progression caves (calls 359B or 35A0).",
+      "Purpose": "Top-level orchestration that triggers event processing and match-cycle entry path (through 0F90:7878).",
+      "Risk": "High",
+      "Notes": "This appears to be the earliest 'football click implies match flow' anchor found so far. Auto-progression patches that invoke 359B/35A0 ran but later corrupted (weather/highlights) — likely missing gating/state.",
+      "_Merge_Source": [
+        "rev2",
+        "(1)"
+      ],
+      "_Merge_Note": "Identical entry present in multiple source documents and merged into one record."
+    },
+    {
+      "Anchor": "01A2:C3D4  call 1DB6:2C10",
+      "Type": "Code (UI helper call)",
+      "When": "Observed in code around 01A2:C3xx sequence while tracing calls",
+      "Purpose": "Invokes 1DB6:2C10 mouse-helper wrapper; NOT sufficient alone to enter match flow.",
+      "Risk": "Low",
+      "Notes": "Useful as runtime anchor for locating 1DB6:2C10 in logs/memory.",
+      "_Merge_Source": [
+        "rev2",
+        "(1)"
+      ],
+      "_Merge_Note": "Identical entry present in multiple source documents and merged into one record."
+    },
+    {
+      "Anchor": "1DB6:2C10  wrapper calling 2A82 -> 2B32 -> 2ADA -> 2B8A",
+      "Type": "Code (mouse/click helper)",
+      "When": "Called from 01A2:C3D4 and in other UI paths; present during football click traces.",
+      "Purpose": "Runs a sequence of mouse/copy helper routines that query mouse state (INT 33h), normalize/copy a 6-byte structure via 1DB6:29EE, and return AX:DX pointer/segment pair.",
+      "Risk": "Medium",
+      "Notes": "Internals: 2B32 uses AX=6 (mouse status) and then 29EE copy; 2B8A uses AX=6,BX=1. Likely general UI click framework.",
+      "_Merge_Source": [
+        "rev2",
+        "(1)"
+      ],
+      "_Merge_Note": "Identical entry present in multiple source documents and merged into one record."
+    },
+    {
+      "Anchor": "01A2:2A15 / 01A2:30B8 / 01A2:3573 / 01A2:3595",
+      "Type": "Football click -> state-4 classifier chain",
+      "When": "Main UI football icon click",
+      "Purpose": "2A15 writes helper result 04; 30B8 returns AL=04; 3573 stores [bp-01]=04; 3595 consumes state 4 and enters the match-cycle branch.",
+      "Risk": "High if forced directly - bypassing helper/classifier side effects is likely to miss packet-derived context.",
+      "_Merge_Source": [
+        "rev2"
+      ]
+    },
+    {
+      "Anchor": "01A2:3553..35B9",
+      "Type": "Controller state machine",
+      "When": "Around football click handling and match-cycle return paths",
+      "Purpose": "Small dispatcher keyed by [bp-01]. State 4 runs 359B -> 35A0 -> 35A5; state 5 runs 35B4; state 1/2 use helper-returned AL to update [bp-01].",
+      "Risk": "Medium-High - mid-function branch region; direct entry to 359B/35A0 is context-sensitive.",
+      "_Merge_Source": [
+        "rev2"
+      ]
+    },
+    {
+      "Anchor": "0F90:7878",
+      "Type": "Top-level event dispatcher",
+      "When": "State-4 branch inside controller",
+      "Purpose": "Reads event-type byte [342A + 3888], mirrors it to 84A2, dispatches to 371A when zero or 764E otherwise, then increments 3888 and continues through 78E0 region.",
+      "Risk": "Medium-High - consumes upstream event/selection context; direct entry can launch wrong/default fixture.",
+      "_Merge_Source": [
+        "rev2"
+      ],
+      "_Merge_Note": "Duplicate/conflicting anchor retained intentionally during merge on 2026-03-24; same Anchor appears in multiple documents with differing details. Clarify later."
+    },
+    {
+      "Anchor": "0F90:371A",
+      "Type": "Selection / pre-launch consumer",
+      "When": "Zero-type branch from 7878",
+      "Purpose": "Consumes current event/fixture context, reads 3886, resolves active fixture record via live tables, seeds 849E/84A0, and prepares arguments for 3888 -> C2A0.",
+      "Risk": "Medium-High - not a standalone single-match entry; depends on correct 3886/pointer-table context.",
+      "_Merge_Source": [
+        "rev2"
+      ],
+      "_Merge_Note": "Duplicate/conflicting anchor retained intentionally during merge on 2026-03-24; same Anchor appears in multiple documents with differing details. Clarify later."
+    },
+    {
+      "Anchor": "3320:849E / 3320:84A0",
+      "Type": "Current fixture team indices",
+      "When": "Latched just before lower orchestration",
+      "Purpose": "Confirmed pair of team indices for the currently selected fixture. Example season-1 fixture 1 yields 0000 / 000B = Arsenal vs Coventry.",
+      "Risk": "Low as read-only anchor; writing them alone is insufficient for full launch context.",
+      "_Merge_Source": [
+        "rev2"
+      ]
+    },
+    {
+      "Anchor": "3320:7484 -> 6323:76BE",
+      "Type": "Live fixture table",
+      "When": "During match-cycle processing",
+      "Purpose": "Pointer from 7484 resolves to a live FIXT-like block with header + 4-byte records (teamA, teamB, goalsA, goalsB) for the current event cycle.",
+      "Risk": "Medium if modified late - results screen can reflect changes, but replay/table logic may already have consumed separate derived data.",
+      "_Merge_Source": [
+        "rev2"
+      ]
+    },
+    {
+      "Anchor": "MISC*.DAT:0x7C..0x8B ; byte 0x84",
+      "Type": "Options block / Show Attendances toggle",
+      "When": "Persistent game options",
+      "Purpose": "16-byte options block in MISC. Show Attendances confirmed at offset 0x84 (block+0x08): 01=ON, 00=OFF. Viable persistent automation toggle candidate.",
+      "Risk": "Low as data anchor; UI-route repurposing may still conflict with broad right-click dismiss patches unless scoped.",
+      "_Merge_Source": [
+        "rev2"
+      ]
+    },
+    {
+      "Anchor": "01A2:2E4D / 01A2:2E50 / 01A2:2E53",
+      "Type": "Safe high-level '?' toggle anchor",
+      "When": "Main UI '?' click (higher-level path; proven stable in fresh runs)",
+      "Purpose": "Best confirmed high-level hook for repurposing '?' into an automation toggle. A 6-byte hook here can safely toggle a cave flag if it restores BOTH stolen instructions `add sp,0002` and `mov ax,331F`, then resumes at 01A2:2E53 (`mov es,ax`).",
+      "Risk": "Medium",
+      "Notes": "Critical finding: earlier Manager Select / UI garble was caused by restoring only `83 C4 02` and not `B8 1F 33`. Safe proof/toggle patch used CS:15F0 / CS:15F1 in cave space and was stable. Original '?' behaviour still continues downstream unless separately suppressed. This is the preferred upstream '?' control anchor.",
+      "_Merge_Source": [
+        "rev2"
+      ]
+    },
+    {
+      "Anchor": "0F90:78E0 (gated rearm using CS:15F0)",
+      "Type": "Safe post-match automation gate",
+      "When": "End of match-cycle, before returning to Main UI",
+      "Purpose": "Confirmed safe place to gate future automation rearms. With a cave that preserves the stolen compare and checks `CS:15F0`, the code can conditionally arm a pending synthetic/action flag only when automation is ON.",
+      "Risk": "Low-Medium",
+      "Notes": "Fresh-run testing showed: `?` ON -> manual football match -> `84B0=01` after match end, UI remained clean. `?` OFF -> no rearm. This anchor is safe even without any 2940/2900 automation trigger present. Related existing 78E0/event-counter entries remain valid.",
+      "_Merge_Source": [
+        "rev2"
+      ]
+    },
+    {
+      "Anchor": "01A2:2A03 / 01A2:2A0A / 01A2:2A15",
+      "Type": "Football rectangle classifier (broad lane -> final football accept)",
+      "When": "Main UI football icon click",
+      "Purpose": "Refines football-specific click handling. `2A03` is a broad vertical lane / Y-range check hit by football and clicks directly above football. `2A0A` remains not-taken for those broad-lane clicks. `2A15` is the first confirmed football-specific assignment, writing action/state 04 to `[bp+06]`.",
+      "Risk": "Medium",
+      "Notes": "Useful discriminator chain: football hits 2A03 -> 2A0A (no jmp) -> 2A15; vertical-above-football clicks hit 2A03/2A0A but not 2A15. This makes 2A15 the cleanest football-side classifier anchor found so far.",
+      "_Merge_Source": [
+        "rev2"
+      ]
+    },
+    {
+      "Anchor": "01A2:3573 / 01A2:3595 (shared action dispatch)",
+      "Type": "Shared post-classifier action/state dispatcher",
+      "When": "After multiple Main UI actions have already been classified",
+      "Purpose": "Consumes action codes in `[bp-01]`. Football arrives as 04, `!` arrives as 07, roster arrives as 01. This region is therefore shared and unsafe for blindly forcing football state.",
+      "Risk": "High",
+      "Notes": "Conflict/clarification note: older documentation may make 359B feel like the first football-only point, but later testing proved 3573/3595 are reached by multiple UI elements. Forcing `[bp-01]=04` here caused unrelated UI elements to start football. Keep the older notes, but treat this as an important correction.",
+      "_Merge_Source": [
+        "rev2"
+      ]
+    },
+    {
+      "Anchor": "01A2:2940",
+      "Type": "Main UI input-packet copy point (fragile synthetic click hook)",
+      "When": "Main UI recurring packet copy / input staging path",
+      "Purpose": "Historically useful synthetic-click injection point because it copies a small input/event packet into the live Main UI working buffer. However, in the new '?'-toggle builds, all attempted reintroductions here became unstable.",
+      "Risk": "High",
+      "Notes": "Base-game bytes around 2940 are `mov di,bx ; mov si,ax ; mov es,cx ; mov ds,dx ; movsw x3`. The older synthetic-click automation concept remains valid, but our re-hook attempts in this thread caused immediate bogus auto-start, weather/news corruption, UI corruption, or crashes. Treat 2940 as conceptually correct but implementation-fragile; not currently safe in combined builds with the new '?' toggle.",
+      "_Merge_Source": [
+        "rev2"
+      ],
+      "_Merge_Note": "Duplicate/conflicting anchor retained intentionally during merge on 2026-03-24; same Anchor appears in multiple documents with differing details. Clarify later."
+    },
+    {
+      "Anchor": "01A2:2939 / 01A2:2900 direct-call tests",
+      "Type": "Unsafe direct-call trigger experiments",
+      "When": "Main UI recurring/ticker paths used for one-shot or countdown tests",
+      "Purpose": "Used as high-frequency test points to directly call 01A2:359B (or similar) instead of synthesizing a click.",
+      "Risk": "High",
+      "Notes": "Direct 359B from 2939 made the UI unresponsive. Revived 2900 direct-countdown automation ran, including cups, but later produced match-cycle corruption around week ~25. Conclusion: these are useful test anchors, but direct entry into 359B is not safe long-term.",
+      "_Merge_Source": [
+        "rev2"
+      ]
+    },
+    {
+      "Anchor": "0F90:78E0",
+      "Type": "Hook point",
+      "When": "End-of-match cycle (post-[3888] compare)",
+      "Purpose": "Reliable post-match re-arm point used to set automation flags/timers after match concludes (safer than mid-cycle hooks).",
+      "Risk": "Low",
+      "_Merge_Source": [
+        "(1)"
+      ]
+    },
+    {
+      "Anchor": "3D90:1490",
+      "Type": "State byte",
+      "When": "Automation",
+      "Purpose": "Countdown timer byte used by UI-ticker consumer; decremented to 0 then triggers match-entry call.",
+      "Risk": "Medium",
+      "_Merge_Source": [
+        "(1)"
+      ]
+    },
+    {
+      "Anchor": "3D90:15F0",
+      "Type": "State byte",
+      "When": "Automation",
+      "Purpose": "ON/OFF toggle flag controlled by '?' button hook; gating for post-match re-arm and automation enable.",
+      "Risk": "Low",
+      "_Merge_Source": [
+        "(1)"
+      ]
+    },
+    {
+      "Anchor": "3D90:15F1",
+      "Type": "State byte",
+      "When": "Automation",
+      "Purpose": "Marker byte used by '?' toggle implementation (debounce/edge marker).",
+      "Risk": "Medium",
+      "_Merge_Source": [
+        "(1)"
+      ]
+    },
+    {
+      "Anchor": "01A2:2E4D",
+      "Type": "UI handler",
+      "When": "Main UI ('?' button)",
+      "Purpose": "Hook point for safe toggle; original handler replaced with far-call into cave to flip 3D90:15F0.",
+      "Risk": "Medium",
+      "_Merge_Source": [
+        "(1)"
+      ]
+    },
+    {
+      "Anchor": "01A2:2940",
+      "Type": "Main UI ticker",
+      "When": "Main UI loop",
+      "Purpose": "Safer recurring hook point (restores overwritten DI/SI setup only) used for synthetic packet injection build.",
+      "Risk": "Low",
+      "_Merge_Source": [
+        "(1)"
+      ],
+      "_Merge_Note": "Duplicate/conflicting anchor retained intentionally during merge on 2026-03-24; same Anchor appears in multiple documents with differing details. Clarify later."
+    },
+    {
+      "Anchor": "1DB6:2AEE",
+      "Type": "Mouse state write",
+      "When": "Many screens",
+      "Purpose": "Patch point used to force BL=1 (right-click) so results screen/menu screens auto-dismiss; ungated version dismisses everything using that mouse state.",
+      "Risk": "Medium",
+      "_Merge_Source": [
+        "(1)"
+      ]
+    },
+    {
+      "Anchor": "01A2:359B",
+      "Type": "Match entry (direct)",
+      "When": "Match automation tests",
+      "Purpose": "Direct match-entry call used for automation; empirically causes corruption around week ~25 in long runs.",
+      "Risk": "High",
+      "_Merge_Source": [
+        "(1)"
+      ]
+    },
+    {
+      "Anchor": "01A2:35A0",
+      "Type": "Match chain call",
+      "When": "Match automation tests",
+      "Purpose": "Calls 0F90:7878 (dispatcher) from state-4 branch; some runs still corrupt ~week 25; cleaner than 359B in some symptoms.",
+      "Risk": "High",
+      "_Merge_Source": [
+        "(1)"
+      ]
+    },
+    {
+      "Anchor": "0F90:7878",
+      "Type": "Event dispatcher",
+      "When": "Match entry chain",
+      "Purpose": "Dispatcher reached from UI state-4 path; calling this directly appeared cleaner than 359B/35A0 but still produced some UI corruption post-match.",
+      "Risk": "Medium",
+      "_Merge_Source": [
+        "(1)"
+      ],
+      "_Merge_Note": "Duplicate/conflicting anchor retained intentionally during merge on 2026-03-24; same Anchor appears in multiple documents with differing details. Clarify later."
+    },
+    {
+      "Anchor": "0F90:371A",
+      "Type": "Selection/pre-launch consumer",
+      "When": "Match entry chain",
+      "Purpose": "Consumes current selection and latches team indices (849E/84A0); candidate higher-level call target for safer match entry.",
+      "Risk": "Medium",
+      "_Merge_Source": [
+        "(1)"
+      ],
+      "_Merge_Note": "Duplicate/conflicting anchor retained intentionally during merge on 2026-03-24; same Anchor appears in multiple documents with differing details. Clarify later."
+    },
+    {
+      "Anchor": "01A2:C3D9",
+      "Type": "Launch corridor (UI)",
+      "When": "Euro/Friendly pages",
+      "Purpose": "Sequence: calls 0F90:0032 and 0F90:01E0 then 1DB6:2A1E; used as BP anchor during football click logging.",
+      "Risk": "Medium",
+      "_Merge_Source": [
+        "(1)"
+      ]
+    },
+    {
+      "Anchor": "0F90:0032",
+      "Type": "Launch helper",
+      "When": "Match launch corridor",
+      "Purpose": "Called from 01A2:C3D9 path; pushes args then calls 1DB6:A5A0; involved when opening match.map / entering match UI.",
+      "Risk": "Medium",
+      "_Merge_Source": [
+        "(1)"
+      ]
+    },
+    {
+      "Anchor": "0F90:01E0",
+      "Type": "Launch helper",
+      "When": "Match launch corridor",
+      "Purpose": "Similar helper called from 01A2:C3D9; involved when opening match.map / entering match UI.",
+      "Risk": "Medium",
+      "_Merge_Source": [
+        "(1)"
+      ]
+    },
+    {
+      "Anchor": "1DB6:2A1E",
+      "Type": "Mouse helper",
+      "When": "Match launch corridor",
+      "Purpose": "int33 function 2 wrapper (button status); called in launch corridor; also appears in 359B chain logs.",
+      "Risk": "Low",
+      "_Merge_Source": [
+        "(1)"
+      ]
+    }
+  ]
+}

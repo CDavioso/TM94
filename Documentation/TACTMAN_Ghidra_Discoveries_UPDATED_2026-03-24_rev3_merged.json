@@ -1,0 +1,572 @@
+[
+  {
+    "Category": "Address mapping",
+    "Runtime_Anchor": "1DB6:A597 (runtime example)",
+    "Ghidra_Finding": "Segment mapping mismatch fixed by byte-pattern search rather than assuming segment bases.",
+    "Ghidra_Location": "3000:621D (matched runtime bytes)",
+    "Evidence_Pattern": "90 0E E8 E4 0C 8B E5 5D CB",
+    "Confidence": "High",
+    "Notes": "Use known runtime opcode sequences to locate the same code unit in Ghidra; overlays/segments may be rebased.",
+    "_Merge_Source": [
+      "rev2",
+      "(1)"
+    ],
+    "_Merge_Note": "Identical entry present in multiple source documents and merged into one record."
+  },
+  {
+    "Category": "DOS read stub",
+    "Runtime_Anchor": "1DB6:BBF2",
+    "Ghidra_Finding": "Found corresponding read stub around Ghidra 3000:7878 (contains int 21h read path; AH=3F).",
+    "Ghidra_Location": "3000:7878 (approx; from earlier pattern search)",
+    "Evidence_Pattern": "CD 21 around read path (AH=3F); pop ds; jnc/jmp handling",
+    "Confidence": "Medium-High",
+    "Notes": "Generic file-read stub used broadly across .map loads; not match-specific.",
+    "_Merge_Source": [
+      "rev2",
+      "(1)"
+    ],
+    "_Merge_Note": "Identical entry present in multiple source documents and merged into one record."
+  },
+  {
+    "Category": "Generic read helper gate",
+    "Runtime_Anchor": "1DB6:BBDD / 1DB6:BBE5",
+    "Ghidra_Finding": "Gate sequence: compares [5F2C] to D6D6; conditional; then indirect call [5F2E].",
+    "Ghidra_Location": "Near read-stub unit (not pinned precisely yet)",
+    "Evidence_Pattern": "81 3E 2C 5F D6 D6 ; 75 04 ; FF 16 2E 5F",
+    "Confidence": "High",
+    "Notes": "Indirection likely performs required init/dispatch. Global patching caused instability; must be scoped.",
+    "_Merge_Source": [
+      "rev2",
+      "(1)"
+    ],
+    "_Merge_Note": "Identical entry present in multiple source documents and merged into one record."
+  },
+  {
+    "Category": "Xref interpretation",
+    "Runtime_Anchor": "N/A",
+    "Ghidra_Finding": "Xrefs often land on internal labels/basic blocks; not always a function entry.",
+    "Ghidra_Location": "N/A",
+    "Evidence_Pattern": "Observed while locating stubs/call targets",
+    "Confidence": "High",
+    "Notes": "When following xrefs, target the correct label/call target bytes, not only function start.",
+    "_Merge_Source": [
+      "rev2",
+      "(1)"
+    ],
+    "_Merge_Note": "Identical entry present in multiple source documents and merged into one record."
+  },
+  {
+    "Category": "Overlay reload behavior",
+    "Runtime_Anchor": "match.map opened/read on match start",
+    "Ghidra_Finding": "Overlays are file-backed; runtime patching overlay RAM is transient across reloads.",
+    "Ghidra_Location": "N/A",
+    "Evidence_Pattern": "INT21 open/read show match.map and chunked reads",
+    "Confidence": "High",
+    "Notes": "Prefer EXE-only hooks or reapply patches at load-time for persistent behavior.",
+    "_Merge_Source": [
+      "rev2",
+      "(1)"
+    ],
+    "_Merge_Note": "Identical entry present in multiple source documents and merged into one record."
+  },
+  {
+    "Category": "Overlay entry + sim gate",
+    "Runtime_Anchor": "0F90:01E0 / 0F90:007B",
+    "Ghidra_Finding": "Identified overlay entry (setup) and a deeper sim gate call into main engine.",
+    "Ghidra_Location": "Overlay code unit (0F90 segment)",
+    "Evidence_Pattern": "0F90:007B CALLF 1DB6:AA32; prologue at 0F90:01E0",
+    "Confidence": "High",
+    "Notes": "Skipping sim call avoids engine but UI transition may already have occurred.",
+    "_Merge_Source": [
+      "rev2",
+      "(1)"
+    ],
+    "_Merge_Note": "Identical entry present in multiple source documents and merged into one record."
+  },
+  {
+    "Category": "Multiple EXE callsites into overlay",
+    "Runtime_Anchor": "01A2:C3E2 / 01A2:C3EE return anchors",
+    "Ghidra_Finding": "Football path uses multiple far-call sites; confirm per path using return address (callsite = ret-5).",
+    "Ghidra_Location": "EXE segment 01A2 (mapping into Ghidra pending for this region)",
+    "Evidence_Pattern": "Return 01A2:C3E2 implies callsite at 01A2:C3DD etc.",
+    "Confidence": "High",
+    "Notes": "Don’t assume one entry point; capture return stacks per scenario.",
+    "_Merge_Source": [
+      "rev2",
+      "(1)"
+    ],
+    "_Merge_Note": "Identical entry present in multiple source documents and merged into one record."
+  },
+  {
+    "Category": "Match.map open caller",
+    "Runtime_Anchor": "INT21 open at 1DB6:C389 (DS:DX=3320:257A => match.map)",
+    "Ghidra_Finding": "Caller derived from stack: return 1DB6:B367 => callsite 1DB6:B362; anchoring match-load pipeline.",
+    "Ghidra_Location": "1DB6 segment (pin in Ghidra next)",
+    "Evidence_Pattern": "Stack shows ret 1DB6:B367; callsite = ret-5",
+    "Confidence": "High",
+    "Notes": "Good anchor for load pipeline even if blocking open isn’t clean.",
+    "_Merge_Source": [
+      "rev2",
+      "(1)"
+    ],
+    "_Merge_Note": "Identical entry present in multiple source documents and merged into one record."
+  },
+  {
+    "Category": "Mouse/event struct copy helper",
+    "Runtime_Anchor": "1DB6:29EE (retf helper)",
+    "Ghidra_Finding": "Copies a small struct (3 words) and conditionally shrinks an argument; likely normalizes mouse coords/event data.",
+    "Ghidra_Location": "1DB6 segment (pin in Ghidra next)",
+    "Evidence_Pattern": "cmp es:[75AA],13 ; shr [bp+0A],1 ; movsw x3 ; retf",
+    "Confidence": "Medium",
+    "Notes": "Relevant if we later inject synthetic clicks: this is part of how UI packages mouse state.",
+    "_Merge_Source": [
+      "rev2",
+      "(1)"
+    ],
+    "_Merge_Note": "Identical entry present in multiple source documents and merged into one record."
+  },
+  {
+    "Category": "Overlay table walk + per-match globals",
+    "Runtime_Anchor": "0F90:371A..3888 path",
+    "Ghidra_Finding": "Code walks pointer tables in ES:SI (from 0F90:7484 region) and writes globals [849E]/[84A0]; then calls 01A2:C2A0 with two pushed bytes.",
+    "Ghidra_Location": "Overlay code unit (0F90 segment)",
+    "Evidence_Pattern": "Writes to 3320:849E and 3320:84A0; uses [3886] index; pushes table bytes [bx+04]/[bx+05]",
+    "Confidence": "Medium-High",
+    "Notes": "These globals correlate with per-fixture progression during match cycle.",
+    "_Merge_Source": [
+      "rev2",
+      "(1)"
+    ],
+    "_Merge_Note": "Identical entry present in multiple source documents and merged into one record."
+  },
+  {
+    "Category": "Read-loop caller to higher helper",
+    "Runtime_Anchor": "1DB6:B10A..B10D (observed later)",
+    "Ghidra_Finding": "Callsite at 1DB6:B10A (E8 AD 0A) returns to B10D and targets 1DB6:BBBA; likely higher-level chunked reader above INT21 stub.",
+    "Ghidra_Location": "BBBA target not yet pinned in Ghidra",
+    "Evidence_Pattern": "push cs ; call rel16 ; return address B10D => target BBBA",
+    "Confidence": "High",
+    "Notes": "Next best naming candidate: ReadFile_Chunked / ReadStream_Chunked (confirm with args and call tree).",
+    "_Merge_Source": [
+      "rev2",
+      "(1)"
+    ],
+    "_Merge_Note": "Identical entry present in multiple source documents and merged into one record."
+  },
+  {
+    "Category": "Mouse pipeline",
+    "Runtime_Anchor": "1DB6:29F7 (observed) / 1DB6:2A8E (INT33 poll wrapper)",
+    "Ghidra_Finding": "Found multiple occurrences of `CMP byte ptr ES:[75AA],0x13` and associated mouse/coord normalization helpers. One helper shifts an argument (likely X/coord) when ES:[75AA]==13 before copying a 3-word struct.",
+    "Ghidra_Location": "2000:eb2e (FUN_2000_eb2e) and 2000:ed22 (FUN_2000_ed22)",
+    "Evidence_Pattern": "26 80 3E AA 75 13 ; (then SHR/SHL) ; MOVSW x3",
+    "Confidence": "High",
+    "Notes": "Search bytes `26 80 3E AA 75 13`. FUN_2000_eb2e does `MOV ES,[5FA4]` then conditional `SHR [BP+param_2],1` and copies 3 words. FUN_2000_ed22 conditionally shifts two stack params left when ES:[75AA]==13.",
+    "_Merge_Source": [
+      "rev2",
+      "(1)"
+    ],
+    "_Merge_Note": "Identical entry present in multiple source documents and merged into one record."
+  },
+  {
+    "Category": "Mouse pipeline",
+    "Runtime_Anchor": "INT33 calls around 1DB6:2AE6..2AFF (observed at click)",
+    "Ghidra_Finding": "Mouse poll wrapper uses INT 33h AX=5 (BX=0) to read button+coords, then packages CX/DX/BL into a local struct and passes it through normalization helper (FUN_2000_eb2e).",
+    "Ghidra_Location": "2000:ebc2 (FUN_2000_ebc2) calling 2000:eb2e",
+    "Evidence_Pattern": "B8 05 00 ; BB 00 00 ; CD 33 ; 89 4E FA ; 89 56 FC ; 88 5E FE ; push; call eb2e",
+    "Confidence": "High",
+    "Notes": "This matches runtime observation that breaks at the INT33 wrapper happen frequently; it’s the polling path, not the click-dispatch path.",
+    "_Merge_Source": [
+      "rev2",
+      "(1)"
+    ],
+    "_Merge_Note": "Identical entry present in multiple source documents and merged into one record."
+  },
+  {
+    "Category": "Match-cycle state",
+    "Runtime_Anchor": "0F90:3888 -> 01A2:C2A0 (observed) and 3320:849E/84A0 BPMs",
+    "Ghidra_Finding": "01A2:C2A0 writes ds:[647B] and compares `es:[849E]` against 0x002E after setting ES from [5F54]; these globals correlate with fixture progression flags observed via BPM 3320:849E/84A0.",
+    "Ghidra_Location": "01A2:C2A0 (EXE); called from 0F90:3888",
+    "Evidence_Pattern": "A2 7B 64 ; 8E 06 54 5F ; 26 83 3E 9E 84 2E",
+    "Confidence": "Medium-High",
+    "Notes": "Useful anchor for ‘match-cycle advanced / fixture index’ tracking. Still need to map exact semantics of 849E/84A0 state machine.",
+    "_Merge_Source": [
+      "rev2",
+      "(1)"
+    ],
+    "_Merge_Note": "Identical entry present in multiple source documents and merged into one record."
+  },
+  {
+    "Category": "Tooling / workflow",
+    "Runtime_Anchor": "DOSBox 0.74-3 debug UI",
+    "Ghidra_Finding": "DOSBox 0.74-3 debugger doesn’t support `u` disassemble command in the console; use `C seg:off` to set code view, or scroll the Code Overview pane (already disassembled).",
+    "Ghidra_Location": "N/A",
+    "Evidence_Pattern": "HELP lists `C [segment]:[offset] - Set code view address`",
+    "Confidence": "High",
+    "Notes": "This impacted our attempt to ‘u 1DB6:xxxx’. Use the Code Overview pane + `C` to jump to addresses.",
+    "_Merge_Source": [
+      "rev2",
+      "(1)"
+    ],
+    "_Merge_Note": "Identical entry present in multiple source documents and merged into one record."
+  },
+  {
+    "Category": "Counters / calendar",
+    "Runtime_Anchor": "0F90:3968  inc word [3886]",
+    "Ghidra_Finding": "Week counter increment and modulo-4 test right after match-cycle tail call; likely controls periodic UI refresh (tables/results).",
+    "Ghidra_Location": "Segment 0F90, near 0F90:34E0 call; locate by pattern 'FF 06 86 38 F6 06 86 38 03 75'.",
+    "Evidence_Pattern": "Runtime code window shows inc [3886] at 0F90:3968 and test byte [3886],03 at 0F90:396C.",
+    "Confidence": "High",
+    "Notes": "BPM confirmed 3320:3886 increments after league games.",
+    "_Merge_Source": [
+      "rev2",
+      "(1)"
+    ],
+    "_Merge_Note": "Identical entry present in multiple source documents and merged into one record."
+  },
+  {
+    "Category": "Counters / calendar",
+    "Runtime_Anchor": "0F90:7878..78A4  inc word [3888]",
+    "Ghidra_Finding": "Event counter increment; reads event-type lookup table at DS:342A+event and stores to DS:84A2 before branching.",
+    "Ghidra_Location": "Segment 0F90 at 0F90:7878; signature '8B 1E 88 38 8A 87 2A 34 A2 A2 84'.",
+    "Evidence_Pattern": "Runtime trace: mov bx,[3888]; mov al,[bx+342A]; mov [84A2],al; inc [3888] at 0F90:78A4.",
+    "Confidence": "High",
+    "Notes": "BPM confirmed 3320:3888 increments after cup events and also after league games.",
+    "_Merge_Source": [
+      "rev2",
+      "(1)"
+    ],
+    "_Merge_Note": "Identical entry present in multiple source documents and merged into one record."
+  },
+  {
+    "Category": "Input / UI",
+    "Runtime_Anchor": "1DB6:2AEE  mov [bp-02],bl (mouse button state)",
+    "Ghidra_Finding": "Mouse button status local; BL comes from INT 33h (AX=6). Used widely by screen frameworks (results, menus, football click).",
+    "Ghidra_Location": "Segment 1DB6 around 0x2B32 / 0x2B8A helpers; search for '88 5E FE' following INT33 blocks.",
+    "Evidence_Pattern": "Runtime shows 1DB6:2B32 uses AX=6,BX=0; stores [bp-02]=BL at 2B46; similar at 2B9E.",
+    "Confidence": "High",
+    "Notes": "Force-right-click patch at 1DB6:2AEE (B3 01 90) dismisses many screens; causes side-effects.",
+    "_Merge_Source": [
+      "rev2",
+      "(1)"
+    ],
+    "_Merge_Note": "Identical entry present in multiple source documents and merged into one record."
+  },
+  {
+    "Category": "Input / UI",
+    "Runtime_Anchor": "01A2:3084..30A9  main UI icon hit-test (ES=331F mouse coords)",
+    "Ghidra_Finding": "Generic hit-test for main UI icons using ES:[0000]=mouse X and ES:[0002]=mouse Y (segment 331F).",
+    "Ghidra_Location": "Segment 01A2 at 0x3084; signature 'B8 1F 33 8E C0 26 81 3E 00 00'.",
+    "Evidence_Pattern": "Breaks on many icons; varying ES:[0000]/[0002] values; branches to 30AF on out-of-bounds.",
+    "Confidence": "Medium",
+    "Notes": "Good dispatcher anchor; downstream handlers lead to 01A2:359B for football.",
+    "_Merge_Source": [
+      "rev2",
+      "(1)"
+    ],
+    "_Merge_Note": "Identical entry present in multiple source documents and merged into one record."
+  },
+  {
+    "Category": "Match flow",
+    "Runtime_Anchor": "01A2:359B  call 1DB6:2A1E; call 0F90:7878; call 1DB6:2A14",
+    "Ghidra_Finding": "Top-level football click handler / match-cycle orchestrator calling into 0F90:7878 event dispatcher.",
+    "Ghidra_Location": "Segment 01A2 at 0x359B; signature '9A 1E 2A B6 1D 9A 78 78 90 0F 9A 14 2A B6 1D'.",
+    "Evidence_Pattern": "LOGL football click traces reach 359B; earlier auto-progression caves invoked 359B/35A0.",
+    "Confidence": "High",
+    "Notes": "Corruption suggests missing gating/state initialization when called out-of-context.",
+    "_Merge_Source": [
+      "rev2",
+      "(1)"
+    ],
+    "_Merge_Note": "Identical entry present in multiple source documents and merged into one record."
+  },
+  {
+    "Category": "Input / UI",
+    "Runtime_Anchor": "1DB6:2C10  wrapper calling 2A82 -> 2B32 -> 2ADA -> 2B8A",
+    "Ghidra_Finding": "Mouse/click helper wrapper orchestrating several subroutines; appears in call chain from 01A2:C3D4.",
+    "Ghidra_Location": "Segment 1DB6 at 0x2C10; signature 'C8 06 00 00 8D 46 FA 16 50 0E E8 64 FE'.",
+    "Evidence_Pattern": "Runtime at 1DB6:2C10 shows series of calls 2A82, 2B32, 2ADA, 2B8A with add sp,0004 between.",
+    "Confidence": "Medium",
+    "Notes": "Useful map for future automation via emulating click path safely.",
+    "_Merge_Source": [
+      "rev2",
+      "(1)"
+    ],
+    "_Merge_Note": "Identical entry present in multiple source documents and merged into one record."
+  },
+  {
+    "Category": "UI classifier / state machine",
+    "Runtime_Anchor": "01A2:2A15 -> 01A2:30B8 -> 01A2:3573 -> 01A2:3595",
+    "Ghidra_Finding": "Football click is classified as controller state 0x04 by the click/helper path. The helper writes 04 to [bp+06] at 01A2:2A15, returns AL=[bp+06] at 01A2:30B8, then 01A2:3573 stores AL into [bp-01]; 01A2:3595 consumes state 04 and enters the match-cycle branch.",
+    "Ghidra_Location": "01A2:2A15 / 01A2:30B8 / 01A2:3573 / 01A2:3595",
+    "Evidence_Pattern": "C6 46 06 04 ; 8A 46 06 ; 88 46 FF ; 80 7E FF 04",
+    "Confidence": "High",
+    "Notes": "Explains why synthetic football packet injection is robust: it drives the authentic state-4 path instead of jumping into lower dispatch/orchestration code.",
+    "_Merge_Source": [
+      "rev2"
+    ]
+  },
+  {
+    "Category": "State-4 branch structure",
+    "Runtime_Anchor": "01A2:3595..35B9",
+    "Ghidra_Finding": "The controller region around 01A2:3553..35B9 behaves as a small state machine keyed by [bp-01]. State 4 runs call 1DB6:2A1E; call 0F90:7878; call 1DB6:2A14, then resets state to 1. State 5 calls 0F90:4448 then resets to 1. State 1/2 feed through helper calls that can change [bp-01].",
+    "Ghidra_Location": "01A2:3553..35B9",
+    "Evidence_Pattern": "80 7E FF 04 ; 9A 1E 2A B6 1D ; 9A 78 78 90 0F ; 9A 14 2A B6 1D",
+    "Confidence": "High",
+    "Notes": "359B/35A0 sit inside the genuine state-4 branch, which explains why they feel 'close' but remain unsafe as direct-call targets when entered out of context.",
+    "_Merge_Source": [
+      "rev2"
+    ]
+  },
+  {
+    "Category": "Top-level event dispatcher",
+    "Runtime_Anchor": "0F90:7878",
+    "Ghidra_Finding": "0F90:7878 is the shared event/match dispatcher. It reads AL from [342A + 3888], mirrors that to 84A2, and branches: if zero, call 0F90:371A; otherwise call 0F90:764E. Afterwards it increments 3888 and compares 3886 against 0x002A before the known 78E0 path.",
+    "Ghidra_Location": "0F90:7878..78AD",
+    "Evidence_Pattern": "8B 1E 88 38 ; 8A 87 2A 34 ; A2 A2 84 ; 0A C0 ; 75 08 ; 0E E8 ... ; FF 06 88 38 ; 83 3E 86 38 2A",
+    "Confidence": "High",
+    "Notes": "This is above 371A/C2A0 and is a better conceptual 'event dispatch' anchor, but still consumes upstream context.",
+    "_Merge_Source": [
+      "rev2"
+    ]
+  },
+  {
+    "Category": "Fixture selection and team latch",
+    "Runtime_Anchor": "0F90:37EE / 0F90:37F7 / 3320:849E / 3320:84A0",
+    "Ghidra_Finding": "Bytes +04 and +05 of the selected live fixture record are copied into globals 849E and 84A0 just before lower orchestration. These globals are confirmed to hold the two team indices for the current fixture.",
+    "Ghidra_Location": "0F90:37EE..37FB",
+    "Evidence_Pattern": "26 8A 47 04 ; A3 9E 84 ; 26 8A 47 05 ; A3 A0 84",
+    "Confidence": "High",
+    "Notes": "Confirmed with the first league fixture of season 1: 849E=0000 and 84A0=000B -> Arsenal (00) vs Coventry (0B).",
+    "_Merge_Source": [
+      "rev2"
+    ]
+  },
+  {
+    "Category": "Live fixture list block",
+    "Runtime_Anchor": "3320:7484 -> 6323:76BE",
+    "Ghidra_Finding": "The live match-cycle fixture table is reached via the pointer table at 3320:7484. The pointed block uses a FIXT-like structure with a header followed by 4-byte records: teamA, teamB, goalsA, goalsB.",
+    "Ghidra_Location": "Runtime/live memory; pointer table around 3320:7484 and record block around 6323:76BE",
+    "Evidence_Pattern": "Pointer 3320:7484 = BE 76 23 63 ; first live record observed as 00 0B 02 01 (Arsenal 2 Coventry 1)",
+    "Confidence": "High",
+    "Notes": "Entries like 21 21 00 00 likely act as blank/sentinel records. The block is a live/transformed runtime copy consistent with earlier FIXT*.DAT RE.",
+    "_Merge_Source": [
+      "rev2"
+    ]
+  },
+  {
+    "Category": "Options block / Show Attendances",
+    "Runtime_Anchor": "MISC*.DAT:0x7C..0x8B ; Show Attendances at +0x08",
+    "Ghidra_Finding": "The 16-byte options/settings block lives at file offset 0x7C in MISC*.DAT. Show Attendances is the byte at offset 0x84 (block+0x08), observed changing 01 -> 00 when toggled ON -> OFF across otherwise identical save-slot files. The EXE also appears to contain the default 16-byte options tail for new-game initialization.",
+    "Ghidra_Location": "File data layout + EXE options/default table tail",
+    "Evidence_Pattern": "Options block example: 00 02 00 01 02 01 02 02 01 02 02 02 02 01 02 01 ; OFF variant flips the 9th byte to 00",
+    "Confidence": "High",
+    "Notes": "Good candidate for repurposing as a persistent automation toggle if the options-screen UX path is preferred over the Main UI '?' button.",
+    "_Merge_Source": [
+      "rev2"
+    ]
+  },
+  {
+    "Category": "Safe '?' control anchor",
+    "Runtime_Anchor": "01A2:2E4D / 01A2:2E50 / 01A2:2E53",
+    "Ghidra_Finding": "Best confirmed high-level '?' anchor. A 6-byte hook here must restore BOTH stolen instructions (`83 C4 02` and `B8 1F 33`) before resuming at 01A2:2E53 (`mov es,ax`).",
+    "Ghidra_Location": "01A2:2E4D..2E53",
+    "Evidence_Pattern": "83 C4 02 B8 1F 33 8E C0",
+    "Confidence": "High",
+    "Notes": "Critical correction from this thread: restoring only `add sp,0002` caused later UI/Manager Select garble. With full stolen-byte restore, a CS:15F0/15F1 cave toggle was stable. This is the preferred upstream '?' repurpose point.",
+    "_Merge_Source": [
+      "rev2"
+    ]
+  },
+  {
+    "Category": "Safe post-match gate",
+    "Runtime_Anchor": "0F90:78E0",
+    "Ghidra_Finding": "78E0 can be safely converted into a post-match automation gate by preserving the stolen compare and checking a cave flag (`CS:15F0`) before arming a pending trigger byte.",
+    "Ghidra_Location": "0F90:78E0..78E5",
+    "Evidence_Pattern": "83 3E 88 38 5F",
+    "Confidence": "High",
+    "Notes": "Fresh-run tests proved this safe: `?` ON plus one manual football click led to `84B0=01` after match end with no UI corruption. This anchor is stable independently of the later trigger mechanism.",
+    "_Merge_Source": [
+      "rev2"
+    ]
+  },
+  {
+    "Category": "Football-side classifier refinement",
+    "Runtime_Anchor": "01A2:2A03 / 01A2:2A0A / 01A2:2A15",
+    "Ghidra_Finding": "2A03 is a broad vertical lane / Y-range check, 2A0A is an early branch that still accepts clicks above the football, and 2A15 is the first clean football-only accept writing state 04 to `[bp+06]`.",
+    "Ghidra_Location": "01A2:2A03..2A15",
+    "Evidence_Pattern": "26 81 3E 02 00 C3 00 ; 77 0D ; C6 46 06 04",
+    "Confidence": "High",
+    "Notes": "Vertical-above-football clicks reached 2A03/2A0A but not 2A15. This is now the cleanest football-specific classifier anchor found in this thread.",
+    "_Merge_Source": [
+      "rev2"
+    ]
+  },
+  {
+    "Category": "Shared action-dispatch correction",
+    "Runtime_Anchor": "01A2:3573 / 01A2:3595",
+    "Ghidra_Finding": "3573/3595 are shared action-dispatch points, not football-only points. Football arrives there as 04, `!` as 07, roster as 01.",
+    "Ghidra_Location": "01A2:3573..359B",
+    "Evidence_Pattern": "88 46 FF ; 80 7E FF 04",
+    "Confidence": "High",
+    "Notes": "Conflict/clarification with earlier interpretations: these addresses sit in the genuine controller state machine, but they are reached by multiple UI actions. Forcing state 04 here caused unrelated UI elements to start football. Keep older notes but treat this as the corrected understanding.",
+    "_Merge_Source": [
+      "rev2"
+    ]
+  },
+  {
+    "Category": "Synthetic click instability",
+    "Runtime_Anchor": "01A2:2940",
+    "Ghidra_Finding": "2940 remains the conceptual Main UI input-packet copy point, but all re-hook implementations attempted in this thread were unstable when combined with the new '?' toggle work.",
+    "Ghidra_Location": "01A2:2940..294A",
+    "Evidence_Pattern": "8B FB 8B F0 8E C1 8E DA A5 A5 A5",
+    "Confidence": "High",
+    "Notes": "Symptoms included immediate bogus automation start, corrupted weather/news ticker, UI corruption, or crashes. Conclusion is not that synthetic click is wrong, but that our current 2940 reimplementation is fragile. This should remain documented alongside the older note that synthetic click was historically the most robust long-run concept.",
+    "_Merge_Source": [
+      "rev2"
+    ]
+  },
+  {
+    "Category": "Direct 359B unsafe long-term",
+    "Runtime_Anchor": "01A2:359B (direct-call experiments via 2939/2900)",
+    "Ghidra_Finding": "Direct entry into 359B is not a safe standalone automation trigger. Short-term runs may work, including cups, but long-run match-cycle corruption still appears.",
+    "Ghidra_Location": "01A2:359B and callers/test hooks 01A2:2939 / 01A2:2900",
+    "Evidence_Pattern": "9A 1E 2A B6 1D ; 9A 78 78 90 0F ; 9A 14 2A B6 1D",
+    "Confidence": "High",
+    "Notes": "Direct 359B from 2939 made the UI unresponsive; revived 2900 direct-countdown automation ran longer but still corrupted match flow around week ~25. Strong evidence that 359B expects upstream context established by the authentic football click chain.",
+    "_Merge_Source": [
+      "rev2"
+    ]
+  },
+  {
+    "Category": "Match Entry Chain",
+    "Runtime_Anchor": "01A2:359B",
+    "Ghidra_Finding": "Direct match-entry call used for automation; leads into mouse helper 1DB6:2A1E then calls 0F90:7878 and 1DB6:2A14; empirically corrupts long runs (~week 25).",
+    "Ghidra_Location": "",
+    "Evidence_Pattern": "callf 1DB6:2A1E; callf 0F90:7878; callf 1DB6:2A14 (seen around 01A2:359B..35A5).",
+    "Confidence": "High",
+    "Notes": "When invoked from UI ticker (2900/2940) via countdown, corruption manifests as odd weather/teams and eventual crash; may skip cup state or violate preconditions.",
+    "_Merge_Source": [
+      "(1)"
+    ]
+  },
+  {
+    "Category": "Match Entry Chain",
+    "Runtime_Anchor": "01A2:35A0",
+    "Ghidra_Finding": "State-4 branch calls dispatcher 0F90:7878. Tested as alternative to 359B; still observed corruption in some long runs; seems to preserve more of chain than 359B in some symptoms.",
+    "Ghidra_Location": "",
+    "Evidence_Pattern": "01A2:35A0 = callf 0F90:7878 (bytes 9A 78 78 90 0F).",
+    "Confidence": "High",
+    "Notes": "",
+    "_Merge_Source": [
+      "(1)"
+    ]
+  },
+  {
+    "Category": "Match Entry Chain",
+    "Runtime_Anchor": "0F90:7878",
+    "Ghidra_Finding": "Event dispatcher reached from UI selection state; direct calls sometimes 'cleaner' than 359B/35A0 (cups may continue) but still shows post-match UI corruption in some builds.",
+    "Ghidra_Location": "",
+    "Evidence_Pattern": "callf 0F90:7878 (9A 78 78 90 0F).",
+    "Confidence": "Medium",
+    "Notes": "Hypothesis: calling dispatcher preserves state transitions better; still must satisfy latched selection vars and UI context.",
+    "_Merge_Source": [
+      "(1)"
+    ]
+  },
+  {
+    "Category": "Match Entry Chain",
+    "Runtime_Anchor": "0F90:371A",
+    "Ghidra_Finding": "Selection/pre-launch consumer; appears to latch team indices (849E/84A0) and then flows toward orchestration (01A2:C2A0). Candidate for safer automation entry (higher-level than dispatcher).",
+    "Ghidra_Location": "",
+    "Evidence_Pattern": "",
+    "Confidence": "Medium",
+    "Notes": "",
+    "_Merge_Source": [
+      "(1)"
+    ]
+  },
+  {
+    "Category": "Match Entry Chain",
+    "Runtime_Anchor": "01A2:C2A0",
+    "Ghidra_Finding": "Orchestration function in match launch corridor; direct automation test produced 'Luton vs Luton' symptom, suggesting missing preconditions (selection/team latch not set).",
+    "Ghidra_Location": "",
+    "Evidence_Pattern": "",
+    "Confidence": "High",
+    "Notes": "",
+    "_Merge_Source": [
+      "(1)"
+    ]
+  },
+  {
+    "Category": "Automation Control",
+    "Runtime_Anchor": "3D90:1490",
+    "Ghidra_Finding": "Countdown timer byte used to defer match-entry call from stable Main UI tick. Implemented via consumer cave that decrements [1490] and when reaches 0 triggers far-call target.",
+    "Ghidra_Location": "",
+    "Evidence_Pattern": "cmp cs:[1490],0; je retf; dec cs:[1490]; jne retf; callf <target>; retf",
+    "Confidence": "High",
+    "Notes": "",
+    "_Merge_Source": [
+      "(1)"
+    ]
+  },
+  {
+    "Category": "Automation Control",
+    "Runtime_Anchor": "0F90:78E0",
+    "Ghidra_Finding": "Safe post-match re-arm point: preserves original 'cmp word [3888],005F' then gates on toggle flag and arms timer/flags.",
+    "Ghidra_Location": "",
+    "Evidence_Pattern": "83 3E 88 38 5F; cmp cs:[15F0],1; jne; mov cs:[1490],01; retf",
+    "Confidence": "High",
+    "Notes": "Using this point appears to avoid some corruption seen when hooking earlier/mid-cycle.",
+    "_Merge_Source": [
+      "(1)"
+    ]
+  },
+  {
+    "Category": "UI Hooking",
+    "Runtime_Anchor": "01A2:2900",
+    "Ghidra_Finding": "Main UI ticker hook used as consumer trigger in early direct-call builds; may be a contributor to corruption/reentrancy; 2940 found safer for synthetic packet injection approach.",
+    "Ghidra_Location": "",
+    "Evidence_Pattern": "",
+    "Confidence": "Medium",
+    "Notes": "",
+    "_Merge_Source": [
+      "(1)"
+    ]
+  },
+  {
+    "Category": "UI Hooking",
+    "Runtime_Anchor": "01A2:2940",
+    "Ghidra_Finding": "Safer recurring hook point for synthetic click injection: overwrote only mov di,bx / mov si,ax setup; returned into movsw sequence; reduced fragility in EXE patch builds.",
+    "Ghidra_Location": "",
+    "Evidence_Pattern": "",
+    "Confidence": "High",
+    "Notes": "",
+    "_Merge_Source": [
+      "(1)"
+    ]
+  },
+  {
+    "Category": "Input Simulation",
+    "Runtime_Anchor": "1DB6:2AEE",
+    "Ghidra_Finding": "Mouse state byte write (mov [bp-02],bl). Patching BL=1 forces right-click dismiss; ungated version dismisses many menus; gated variants required to restrict to results screen.",
+    "Ghidra_Location": "",
+    "Evidence_Pattern": "original: 88 5E FE; patch: B3 01 90",
+    "Confidence": "High",
+    "Notes": "",
+    "_Merge_Source": [
+      "(1)"
+    ]
+  },
+  {
+    "Category": "Logging/Anchors",
+    "Runtime_Anchor": "01A2:C3D9",
+    "Ghidra_Finding": "Football click logging: BP at 01A2:C3D9 hits in Euro/Friendly page launch corridor; calls 0F90:0032 and 0F90:01E0 then 1DB6:2A1E; opens match.map shortly after.",
+    "Ghidra_Location": "",
+    "Evidence_Pattern": "",
+    "Confidence": "Medium",
+    "Notes": "Useful anchor for tracing alternate match entry paths (domestic/euro friendlies) distinct from main football icon chain.",
+    "_Merge_Source": [
+      "(1)"
+    ]
+  }
+]
